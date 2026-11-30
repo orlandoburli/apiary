@@ -43,6 +43,7 @@ func init() {
 
 	rootCmd.AddCommand(
 		newRunCmd(),
+		newReloadCmd(),
 		newDashboardCmd(),
 		newStatusCmd(),
 		newValidateCmd(),
@@ -69,6 +70,7 @@ func init() {
 		newImproveCmd(),
 		newExportCmd(),
 		newMigrateCmd(),
+		newMCPServeCmd(),
 	)
 }
 

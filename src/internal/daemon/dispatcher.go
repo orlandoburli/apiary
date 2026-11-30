@@ -45,15 +45,58 @@ type sourceStat struct {
 	inFlight  int
 }
 
+// sourceLoop is one running poll loop. done closes when pollLoop returns, which
+// is what lets a reload stop a changed source completely before starting its
+// replacement: cancelling alone would let two loops poll the same source until
+// the old one noticed.
+type sourceLoop struct {
+	cancel  context.CancelFunc
+	done    chan struct{}
+	adapter source.Adapter
+	cfg     config.SourceConfig
+}
+
 // Dispatcher polls configured sources, routes cells to workers, and manages
 // concurrent runner invocations.
 type Dispatcher struct {
-	cfg        *config.Config
+	cfgPtr     atomic.Pointer[config.Config]
 	configFile string
-	startedAt  time.Time
+	// profileName is the --profile this daemon started with. The profile is not
+	// in the file, so a config loaded fresh on reload has the base agents;
+	// without it, every reload would silently drop the overrides.
+	profileName string
+	startedAt   time.Time
 
-	router      *router.Router
+	// reloadMu serializes reloads and guards lastReload, the most recent
+	// attempt reported by /status.
+	reloadMu   sync.Mutex
+	lastReload *ReloadResult
+	// watchInterval is how often the config watcher stats the file. Zero means
+	// defaultConfigWatchInterval; a test sets it to something short.
+	watchInterval time.Duration
+
+	router *router.Router
+	// srcMu guards sources and sourceLoops. Reloading replaces adapters while
+	// poll loops and routing read them, so every access goes through source or
+	// the helpers below; the maps are never iterated unlocked.
+	srcMu       sync.RWMutex
 	sources     map[string]source.Adapter
+	sourceLoops map[string]*sourceLoop
+	// rootCtx is the context Start received, the parent of every poll loop
+	// including ones a reload starts later. started says whether Start has run:
+	// before that a reload only updates adapters, and Start reads the new config.
+	rootCtx context.Context
+	started bool
+	// sourcePlugins resolves plugin-bridged sources at adapter build time. It is
+	// discovered once at New; reloads reuse the same clients.
+	sourcePlugins map[string]*plugin.Client
+	// sourceFactory builds a fresh adapter for a source type. Nil means
+	// source.New; tests replace it to observe polling and force build failures.
+	sourceFactory func(typeName string) (source.Adapter, bool)
+	// loopWG tracks poll-loop goroutines so a reload can wait for a stopped loop
+	// and the daemon can wait for loops a reload started.
+	loopWG sync.WaitGroup
+
 	runners     map[string]runnerimpl.Runner
 	agentRunner map[string]string
 	// agentFallbacks holds each agent's rate-limit failover chain (primary
@@ -200,8 +243,8 @@ func (d *Dispatcher) pauseRunnerWithKind(runnerType string, until time.Time, kin
 		switch kind {
 		case model.FailureCreditExhausted:
 			cooldown := 24 * time.Hour
-			if d.cfg != nil {
-				cooldown = d.cfg.Settings.CreditExhaustedCooldownDuration()
+			if cfg := d.config(); cfg != nil {
+				cooldown = cfg.Settings.CreditExhaustedCooldownDuration()
 			}
 			until = time.Now().Add(cooldown)
 		case model.FailureAborted:
@@ -224,10 +267,54 @@ func (d *Dispatcher) pauseRunnerWithKind(runnerType string, until time.Time, kin
 	return until
 }
 
+// config returns the current configuration. Reload swaps the pointer
+// wholesale and never mutates a live config, so readers need no lock.
+func (d *Dispatcher) config() *config.Config {
+	return d.cfgPtr.Load()
+}
+
 // New builds and connects a Dispatcher from the given config.
 // Pass nil for db and logger to skip state persistence and logging to SQLite.
 // profileName selects a named runner profile (from cfg.Profiles) that overrides
 // per-agent runner/model/fallbacks settings. An empty string means base config.
+
+// applyProfileOverrides rewrites the agents with the named profile's settings.
+//
+// It runs on every config that will be used — at startup, and again on every
+// reload. The profile is not part of the file, so a config loaded fresh from
+// disk already has the base agents: storing that without re-applying the
+// profile would silently drop --profile on the first save.
+func applyProfileOverrides(cfg *config.Config, name string) {
+	if cfg == nil || name == "" {
+		return
+	}
+	profile, ok := cfg.Profiles[name]
+	if !ok {
+		aplog.Warn("profile %q not found — continuing with base config", name)
+		return
+	}
+	for i := range cfg.Agents {
+		ac := &cfg.Agents[i]
+		overrides, ok := profile[ac.ID]
+		if !ok {
+			continue
+		}
+		if overrides.Runner != "" {
+			ac.Runner = overrides.Runner
+		}
+		if overrides.Model != "" {
+			ac.Model = overrides.Model
+		}
+		if overrides.Fallbacks != nil {
+			ac.Fallbacks = overrides.Fallbacks
+		}
+		if overrides.FallbackStrategy != "" {
+			ac.FallbackStrategy = overrides.FallbackStrategy
+		}
+	}
+	aplog.Info("active profile: %s (%d agent overrides)", name, len(profile))
+}
+
 func New(ctx context.Context, cfg *config.Config, configFile string, dbClient *db.Client, logger *logging.Logger, profileName ...string) (*Dispatcher, error) {
 	// Privilege ceiling: agent CLIs inherit the daemon's uid, so running as root
 	// means a prompt-injected agent executes as root. Warn by default (a hard
@@ -246,11 +333,11 @@ func New(ctx context.Context, cfg *config.Config, configFile string, dbClient *d
 	}
 
 	d := &Dispatcher{
-		cfg:             cfg,
 		configFile:      configFile,
 		startedAt:       time.Now(),
 		router:          r,
 		sources:         make(map[string]source.Adapter),
+		sourceLoops:     make(map[string]*sourceLoop),
 		runners:         make(map[string]runnerimpl.Runner),
 		agentRunner:     make(map[string]string),
 		agentFallbacks:  make(map[string][]runnerCandidate),
@@ -261,6 +348,7 @@ func New(ctx context.Context, cfg *config.Config, configFile string, dbClient *d
 		agentSem:        make(map[string]chan struct{}),
 		stats:           make(map[string]*sourceStat),
 	}
+	d.cfgPtr.Store(cfg)
 
 	registry, pluginErrs := plugin.DiscoverConfigured(cfg.PluginDirs, configFile, version.Version)
 	pluginErrs = append(pluginErrs, plugin.ValidateConfigured(registry, cfg.Plugins)...)
@@ -281,6 +369,7 @@ func New(ctx context.Context, cfg *config.Config, configFile string, dbClient *d
 	for _, client := range sourceClients {
 		sourcePlugins[client.ID()] = client
 	}
+	d.sourcePlugins = sourcePlugins
 	if dbClient != nil {
 		dbClient.SetEventSensitiveFields(cfg.Settings.Events.SensitiveFields)
 	}
@@ -317,45 +406,15 @@ func New(ctx context.Context, cfg *config.Config, configFile string, dbClient *d
 		d.agentSem[ac.ID] = make(chan struct{}, maxW)
 	}
 
-	for _, sc := range cfg.Sources {
-		adapter, ok := source.New(sc.Type)
-		if !ok {
-			return nil, fmt.Errorf("source %q: unknown type %q", sc.ID, sc.Type)
-		}
-
-		// Set the source ID on the adapter if it supports it
-		if si, ok := adapter.(interface {
-			SetID(id string)
-		}); ok {
-			si.SetID(sc.ID)
-		}
-
-		// Plugin-bridged sources resolve their plugin client at Connect; hand
-		// them the enabled source-capable clients before connecting.
-		if pb, ok := adapter.(interface {
-			BindPluginLookup(func(pluginID string) (pluginsource.Invoker, bool))
-		}); ok {
-			pb.BindPluginLookup(func(pluginID string) (pluginsource.Invoker, bool) {
-				client, ok := sourcePlugins[pluginID]
-				return client, ok
-			})
-		}
-
-		if err := adapter.Connect(ctx, sc.Config); err != nil {
-			return nil, fmt.Errorf("source %q: connect: %w", sc.ID, err)
-		}
-		if fs, ok := adapter.(interface {
-			SetFilters(states, labels []string)
-		}); ok {
-			fs.SetFilters(sc.Filters.States, sc.Filters.Labels)
-		}
-		if js, ok := adapter.(interface {
-			SetJQL(jql string)
-		}); ok {
-			js.SetJQL(sc.Filters.JQL)
-		}
-		d.sources[sc.ID] = adapter
-		d.stats[sc.ID] = &sourceStat{}
+	adapters, sourceErrs := d.buildSourceAdapters(ctx, cfg)
+	if len(sourceErrs) > 0 {
+		// Preserve the original first-error semantics: New named the first
+		// source that failed to build, and callers act on that message.
+		return nil, sourceErrs[0]
+	}
+	for id, adapter := range adapters {
+		d.sources[id] = adapter
+		d.stats[id] = &sourceStat{}
 	}
 
 	// Build runner ID map for lookup
@@ -371,33 +430,10 @@ func New(ctx context.Context, cfg *config.Config, configFile string, dbClient *d
 	if len(profileName) > 0 {
 		activeProfile = profileName[0]
 	}
-	if activeProfile != "" {
-		profile, ok := cfg.Profiles[activeProfile]
-		if !ok {
-			aplog.Warn("profile %q not found — continuing with base config", activeProfile)
-		} else {
-			for i := range cfg.Agents {
-				ac := &cfg.Agents[i]
-				overrides, ok := profile[ac.ID]
-				if !ok {
-					continue
-				}
-				if overrides.Runner != "" {
-					ac.Runner = overrides.Runner
-				}
-				if overrides.Model != "" {
-					ac.Model = overrides.Model
-				}
-				if overrides.Fallbacks != nil {
-					ac.Fallbacks = overrides.Fallbacks
-				}
-				if overrides.FallbackStrategy != "" {
-					ac.FallbackStrategy = overrides.FallbackStrategy
-				}
-			}
-			aplog.Info("active profile: %s (%d agent overrides)", activeProfile, len(profile))
-		}
-	}
+	applyProfileOverrides(cfg, activeProfile)
+	// Remember it for reloads: the file has the base agents, and a fresh load
+	// has to be overlaid again or the profile silently disappears on save.
+	d.profileName = activeProfile
 
 	// Instantiate runners from agents
 	for _, ac := range cfg.Agents {
@@ -429,7 +465,7 @@ func New(ctx context.Context, cfg *config.Config, configFile string, dbClient *d
 			return nil, fmt.Errorf("agent %q: runner type %q not found", ac.ID, rc.Type)
 		}
 
-		if err := ra.Configure(injectRunnerSecurity(runnerConfigWithMCPs(rc.Config, rc.MCPs, ac.MCPs), rc.Sandbox, rc.EnvPassthrough)); err != nil {
+		if err := ra.Configure(injectRunnerSecurity(d.runnerConfigWithMCPs(rc.Config, rc.MCPs, ac.MCPs), rc.Sandbox, rc.EnvPassthrough)); err != nil {
 			return nil, fmt.Errorf("agent %q: configure runner: %w", ac.ID, err)
 		}
 
@@ -461,7 +497,7 @@ func New(ctx context.Context, cfg *config.Config, configFile string, dbClient *d
 			if !ok {
 				return nil, fmt.Errorf("agent %q: fallback runner type %q not found", ac.ID, fAdapterName)
 			}
-			if err := fra.Configure(injectRunnerSecurity(runnerConfigWithMCPs(frc.Config, frc.MCPs, ac.MCPs), frc.Sandbox, frc.EnvPassthrough)); err != nil {
+			if err := fra.Configure(injectRunnerSecurity(d.runnerConfigWithMCPs(frc.Config, frc.MCPs, ac.MCPs), frc.Sandbox, frc.EnvPassthrough)); err != nil {
 				return nil, fmt.Errorf("agent %q: configure fallback runner %q: %w", ac.ID, fb.Runner, err)
 			}
 			if fAdapterName == "opencode" {
@@ -504,13 +540,189 @@ func New(ctx context.Context, cfg *config.Config, configFile string, dbClient *d
 	return d, nil
 }
 
+// buildSourceAdapters constructs and connects one adapter per configured source
+// and returns them by id, without installing anything on the Dispatcher. New and
+// ReloadConfig both use it; keeping installation at the call site is what lets a
+// reload reject a bad source before it disturbs the running set.
+func (d *Dispatcher) buildSourceAdapters(ctx context.Context, cfg *config.Config) (map[string]source.Adapter, []error) {
+	ids := make(map[string]bool, len(cfg.Sources))
+	for _, sc := range cfg.Sources {
+		ids[sc.ID] = true
+	}
+	return d.buildSourceAdaptersFor(ctx, cfg, ids)
+}
+
+// buildSourceAdaptersFor builds only the named source ids. It stops at the first
+// failure, preserving New's original behaviour: a source that cannot connect
+// must not be followed by connecting adapters nobody will use.
+func (d *Dispatcher) buildSourceAdaptersFor(ctx context.Context, cfg *config.Config, ids map[string]bool) (map[string]source.Adapter, []error) {
+	adapters := make(map[string]source.Adapter, len(ids))
+	for _, sc := range cfg.Sources {
+		if !ids[sc.ID] {
+			continue
+		}
+		adapter, err := d.buildSourceAdapter(ctx, sc)
+		if err != nil {
+			return nil, []error{err}
+		}
+		adapters[sc.ID] = adapter
+	}
+	return adapters, nil
+}
+
+// buildSourceAdapter constructs, binds, and connects one source adapter. It is
+// the per-source half of New that used to be inlined there.
+func (d *Dispatcher) buildSourceAdapter(ctx context.Context, sc config.SourceConfig) (source.Adapter, error) {
+	factory := d.sourceFactory
+	if factory == nil {
+		factory = source.New
+	}
+	adapter, ok := factory(sc.Type)
+	if !ok {
+		return nil, fmt.Errorf("source %q: unknown type %q", sc.ID, sc.Type)
+	}
+
+	// Set the source ID on the adapter if it supports it
+	if si, ok := adapter.(interface {
+		SetID(id string)
+	}); ok {
+		si.SetID(sc.ID)
+	}
+
+	// Plugin-bridged sources resolve their plugin client at Connect; hand them
+	// the enabled source-capable clients before connecting. sourcePlugins is
+	// discovered once at New and never mutated afterwards, so reloads can share
+	// the same clients without a lock.
+	if pb, ok := adapter.(interface {
+		BindPluginLookup(func(pluginID string) (pluginsource.Invoker, bool))
+	}); ok {
+		pb.BindPluginLookup(func(pluginID string) (pluginsource.Invoker, bool) {
+			client, ok := d.sourcePlugins[pluginID]
+			return client, ok
+		})
+	}
+
+	if err := adapter.Connect(ctx, sc.Config); err != nil {
+		return nil, fmt.Errorf("source %q: connect: %w", sc.ID, err)
+	}
+	if fs, ok := adapter.(interface {
+		SetFilters(states, labels []string)
+	}); ok {
+		fs.SetFilters(sc.Filters.States, sc.Filters.Labels)
+	}
+	if js, ok := adapter.(interface {
+		SetJQL(jql string)
+	}); ok {
+		js.SetJQL(sc.Filters.JQL)
+	}
+	return adapter, nil
+}
+
+// source returns the live adapter for id, or nil when no such source is
+// configured. Routing and workflow side effects call this instead of reading the
+// map, because ReloadConfig swaps entries while they run.
+func (d *Dispatcher) source(id string) source.Adapter {
+	d.srcMu.RLock()
+	defer d.srcMu.RUnlock()
+	return d.sources[id]
+}
+
+// sourceRunContextKey carries the daemon-lifetime context a poll loop's
+// dispatched runs should use. A source loop's own context is cancelled when the
+// source is removed or edited; a run it already dispatched must survive that.
+type sourceRunContextKey struct{}
+
+// runContext returns the context a dispatched run should inherit. Inside a poll
+// loop that is the daemon context (the loop's parent), so stopping the loop for
+// a reload does not cancel work it started; on daemon shutdown the parent is
+// cancelled too, so runs still stop. Every other caller gets ctx back unchanged.
+func (d *Dispatcher) runContext(ctx context.Context) context.Context {
+	if parent, ok := ctx.Value(sourceRunContextKey{}).(context.Context); ok {
+		return parent
+	}
+	return ctx
+}
+
+// startSourceLoop runs pollLoop for one source as a child of parent and records
+// how to stop it. Holding the cancel and done channel in a registry is what makes
+// a loop restartable: ReloadConfig can cancel a changed source and prove the old
+// loop exited before the replacement polls.
+func (d *Dispatcher) startSourceLoop(parent context.Context, sc config.SourceConfig, adapter source.Adapter) {
+	ctx, cancel := context.WithCancel(parent)
+	ctx = context.WithValue(ctx, sourceRunContextKey{}, parent)
+	done := make(chan struct{})
+	loop := &sourceLoop{cancel: cancel, done: done, adapter: adapter, cfg: sc}
+
+	d.srcMu.Lock()
+	if d.sourceLoops == nil {
+		d.sourceLoops = make(map[string]*sourceLoop)
+	}
+	var previousDone chan struct{}
+	if previous, ok := d.sourceLoops[sc.ID]; ok {
+		// Nothing should reach here; if it does, stop the old loop rather than
+		// leave two polling the same source forever.
+		previous.cancel()
+		previousDone = previous.done
+		aplog.Warn("source %s: replacing a poll loop that was still registered", sc.ID)
+	}
+	d.sourceLoops[sc.ID] = loop
+	d.srcMu.Unlock()
+
+	if previousDone != nil {
+		<-previousDone
+	}
+
+	d.loopWG.Add(1)
+	go func() {
+		defer d.loopWG.Done()
+		defer close(done)
+		d.pollLoop(ctx, sc, adapter)
+	}()
+}
+
+// stopSourceLoop cancels a source's poll loop and waits for pollLoop to return.
+// Waiting is the point: a changed source must never have two loops polling it,
+// even briefly, and its in-flight runs keep the adapter they captured.
+func (d *Dispatcher) stopSourceLoop(id string) {
+	d.srcMu.Lock()
+	loop := d.sourceLoops[id]
+	delete(d.sourceLoops, id)
+	d.srcMu.Unlock()
+	if loop == nil {
+		return
+	}
+	loop.cancel()
+	<-loop.done
+}
+
+// sourceLoopParent reports the context a reload should start new loops under and
+// whether Start has run. Before Start there is no daemon lifetime to attach to,
+// so a reload installs adapters only; Start then starts every configured source,
+// including the new ones.
+func (d *Dispatcher) sourceLoopParent() (context.Context, bool) {
+	d.srcMu.RLock()
+	defer d.srcMu.RUnlock()
+	if !d.started || d.rootCtx == nil {
+		return nil, false
+	}
+	return d.rootCtx, true
+}
+
 // Start launches one poll goroutine per source.
 // Cancel ctx to initiate a graceful shutdown; then call wg.Wait().
 func (d *Dispatcher) Start(ctx context.Context, wg *sync.WaitGroup) {
+	cfg := d.config()
+	// Remember the daemon lifetime now: a reload may start poll loops later, and
+	// they must be children of this context, not of the request that asked for the
+	// reload (which returns and cancels).
+	d.srcMu.Lock()
+	d.rootCtx = ctx
+	d.started = true
+	d.srcMu.Unlock()
 	// Enforce the shared git hooks directory on the agents' repo checkouts
 	// (settings.git_hooks) before the first dispatch, so pre-push hooks gate
 	// agent pushes from the very first run.
-	installGitHooks(d.cfg.Settings.GitHooks)
+	installGitHooks(cfg.Settings.GitHooks)
 
 	// Say so, once, before the first dispatch when an agent declares a skill
 	// that is not on disk: the run would otherwise proceed with the agent
@@ -600,7 +812,7 @@ func (d *Dispatcher) Start(ctx context.Context, wg *sync.WaitGroup) {
 		}()
 	}
 	if d.db != nil {
-		if retention := d.cfg.Settings.Events.RetentionDuration(); retention > 0 {
+		if retention := cfg.Settings.Events.RetentionDuration(); retention > 0 {
 			if n, err := d.db.PruneExecutionEventsBefore(ctx, time.Now().Add(-retention)); err != nil {
 				aplog.Warn("prune execution events: %v", err)
 			} else if n > 0 {
@@ -662,8 +874,8 @@ func (d *Dispatcher) Start(ctx context.Context, wg *sync.WaitGroup) {
 	// Prune old service_logs/task_logs rows once at startup and then daily,
 	// mirroring the file-side retention (settings.log_max_age_days). Without
 	// this the log tables dominate apiary.db on long-lived deployments.
-	if d.db != nil && d.cfg.Settings.LogMaxAgeDays > 0 {
-		maxAge := time.Duration(d.cfg.Settings.LogMaxAgeDays) * 24 * time.Hour
+	if d.db != nil && cfg.Settings.LogMaxAgeDays > 0 {
+		maxAge := time.Duration(cfg.Settings.LogMaxAgeDays) * 24 * time.Hour
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -685,7 +897,7 @@ func (d *Dispatcher) Start(ctx context.Context, wg *sync.WaitGroup) {
 	// Back-fill cost_usd on finished cursor-cli executions from Cursor's
 	// dashboard usage API (settings.cursor_cost), at startup and then every
 	// sweep interval. The Cursor agent CLI streams token counts but no cost.
-	if d.db != nil && d.cfg.Settings.CursorCost.Enabled {
+	if d.db != nil && cfg.Settings.CursorCost.Enabled {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -705,18 +917,37 @@ func (d *Dispatcher) Start(ctx context.Context, wg *sync.WaitGroup) {
 		}()
 	}
 
-	for _, sc := range d.cfg.Sources {
-		sc := sc
-		adapter, ok := d.sources[sc.ID]
-		if !ok {
+	// Watch the config file last, so its baseline is taken after every startup
+	// pass has read the config this process booted with.
+	if cfg.Settings.WatchConfigEnabled() {
+		d.startConfigWatcher(ctx, wg)
+	}
+
+	// Keep the poll-loop WaitGroup above zero for the daemon's lifetime. Without
+	// this sentinel, a reload that stops the last source takes the counter to
+	// zero, and the next reload's Add races the waiter below — the runtime
+	// rejects reusing a WaitGroup while Wait is still returning.
+	d.loopWG.Add(1)
+	go func() {
+		defer d.loopWG.Done()
+		<-ctx.Done()
+	}()
+
+	for _, sc := range d.config().Sources {
+		adapter := d.source(sc.ID)
+		if adapter == nil {
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			d.pollLoop(ctx, sc, adapter)
-		}()
+		d.startSourceLoop(ctx, sc, adapter)
 	}
+	// Wait for every poll loop, including ones a reload starts after this
+	// returns. The sentinel above guarantees the counter cannot hit zero while
+	// the daemon is running, so those Add calls are safe.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		d.loopWG.Wait()
+	}()
 }
 
 // pruneLogsLoop deletes DB log rows older than maxAge, at startup and then
@@ -768,7 +999,7 @@ func (d *Dispatcher) pruneMemoryLoop(ctx context.Context) {
 // pruneTaskMemoryOnce runs one retention sweep over the task-memory note files
 // and returns how many were deleted.
 func (d *Dispatcher) pruneTaskMemoryOnce(ctx context.Context) int {
-	retention := d.cfg.Settings.Memory.TaskRetentionDuration()
+	retention := d.config().Settings.Memory.TaskRetentionDuration()
 	notes, err := d.memStore.ListTaskNotes()
 	if err != nil {
 		aplog.Warn("prune task memory: %v", err)
@@ -833,9 +1064,9 @@ func (d *Dispatcher) DryRun(ctx context.Context) error {
 	total := 0
 	matched := 0
 
-	for _, sc := range d.cfg.Sources {
-		adapter, ok := d.sources[sc.ID]
-		if !ok {
+	for _, sc := range d.config().Sources {
+		adapter := d.source(sc.ID)
+		if adapter == nil {
 			continue
 		}
 
@@ -879,9 +1110,9 @@ func (d *Dispatcher) RunOnce(ctx context.Context) error {
 	var mu sync.Mutex
 	var failedIDs []string
 
-	for _, sc := range d.cfg.Sources {
-		adapter, ok := d.sources[sc.ID]
-		if !ok {
+	for _, sc := range d.config().Sources {
+		adapter := d.source(sc.ID)
+		if adapter == nil {
 			continue
 		}
 
@@ -933,6 +1164,7 @@ func (d *Dispatcher) RunOnce(ctx context.Context) error {
 
 // Status returns a snapshot for the IPC status endpoint.
 func (d *Dispatcher) Status() StatusResponse {
+	cfg := d.config()
 	// Build per-agent concurrency status.
 	//
 	// This counts the agent processes that are actually running, not the
@@ -947,7 +1179,7 @@ func (d *Dispatcher) Status() StatusResponse {
 	// it uses the same liveness rule as the dashboard's Running tab, so the
 	// status and the dashboard cannot disagree about the same process.
 	agentStatus := make(map[string]int)
-	for _, ac := range d.cfg.Agents {
+	for _, ac := range cfg.Agents {
 		agentStatus[ac.ID] = 0
 	}
 	if d.db != nil {
@@ -967,14 +1199,15 @@ func (d *Dispatcher) Status() StatusResponse {
 		PID:        os.Getpid(),
 		ConfigFile: d.configFile,
 		Uptime:     humanDuration(time.Since(d.startedAt)),
+		LastReload: d.lastReloadResult(),
 		Concurrency: ConcurrencyStatus{
-			Max:         d.cfg.Settings.Concurrency,
+			Max:         cfg.Settings.Concurrency,
 			Active:      int(d.active.Load()),
 			AgentActive: agentStatus,
 		},
 	}
 
-	for _, sc := range d.cfg.Sources {
+	for _, sc := range cfg.Sources {
 		st := d.getStat(sc.ID)
 		ago := "never"
 		if !st.lastPoll.IsZero() {
@@ -1012,7 +1245,7 @@ func (d *Dispatcher) Status() StatusResponse {
 		}
 		if workers, err := d.dispatchQueue.ListWorkers(context.Background()); err == nil {
 			for _, worker := range workers {
-				resp.Queue.Workers = append(resp.Queue.Workers, QueueWorkerStatus{ID: worker.ID, Pool: worker.Pool, Ready: worker.Ready, Healthy: time.Since(worker.LastHeartbeat) <= d.cfg.Settings.Queue.WorkerTimeoutValue(), Draining: worker.Draining, Capacity: worker.Capacity, ActiveJobs: worker.ActiveJobs, LastHeartbeat: humanDuration(time.Since(worker.LastHeartbeat)) + " ago"})
+				resp.Queue.Workers = append(resp.Queue.Workers, QueueWorkerStatus{ID: worker.ID, Pool: worker.Pool, Ready: worker.Ready, Healthy: time.Since(worker.LastHeartbeat) <= cfg.Settings.Queue.WorkerTimeoutValue(), Draining: worker.Draining, Capacity: worker.Capacity, ActiveJobs: worker.ActiveJobs, LastHeartbeat: humanDuration(time.Since(worker.LastHeartbeat)) + " ago"})
 			}
 		}
 	}
@@ -1169,6 +1402,7 @@ func (d *Dispatcher) resolveHistoryTaskID(ctx context.Context, source, item stri
 // id; that, and anything else that resolves to nothing, returns ErrUnknownCell
 // and touches nothing.
 func (d *Dispatcher) ForceRestart(ctx context.Context, ref string) (RestartResult, error) {
+	cfg := d.config()
 	cellID, number, err := d.resolveCellRef(ctx, ref, "")
 	if err != nil {
 		return RestartResult{CellID: ref}, err
@@ -1241,8 +1475,8 @@ func (d *Dispatcher) ForceRestart(ctx context.Context, ref string) (RestartResul
 	}
 
 	// Reset the source state (set back to todo) so the next poll picks it up
-	for _, sc := range d.cfg.Sources {
-		if adapter, ok := d.sources[sc.ID]; ok {
+	for _, sc := range cfg.Sources {
+		if adapter := d.source(sc.ID); adapter != nil {
 			if ss, ok := adapter.(source.StateSetter); ok {
 				_ = ss.SetState(ctx, model.SourceItem{ID: cellID}, "todo")
 			}
@@ -1259,9 +1493,9 @@ func (d *Dispatcher) ForceRestart(ctx context.Context, ref string) (RestartResul
 		restartCell    model.SourceItem
 		restartAdapter source.Adapter
 	)
-	for _, sc := range d.cfg.Sources {
-		adapter, ok := d.sources[sc.ID]
-		if !ok {
+	for _, sc := range cfg.Sources {
+		adapter := d.source(sc.ID)
+		if adapter == nil {
 			continue
 		}
 		poller, ok := adapter.(source.TaskPoller)
@@ -1498,7 +1732,7 @@ func (d *Dispatcher) controlLabels(cell model.SourceItem) []string {
 			excluded[strings.ToLower(l)] = true
 		}
 	}
-	for _, wf := range d.cfg.Workflows {
+	for _, wf := range d.config().Workflows {
 		if wf.Trigger != nil {
 			collect(wf.Trigger.Match)
 		}
@@ -1544,6 +1778,23 @@ func (d *Dispatcher) StartServer(ctx context.Context, wg *sync.WaitGroup) error 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	mux.HandleFunc("/reload", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		res := d.ReloadConfig(ctx)
+		// The body always carries the result, including on rejection: the CLI
+		// prints the diff and the error from it. 409 (not 400) because the
+		// request was well-formed — the daemon declined to apply this config.
+		status := http.StatusOK
+		if !res.Applied {
+			status = http.StatusConflict
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(res)
+	})
 	mux.HandleFunc("/events", d.handleExecutionEvents)
 	mux.HandleFunc("/events/stream", d.handleExecutionEventStream)
 	mux.HandleFunc("/approvals", d.handleApprovals)
@@ -1552,6 +1803,11 @@ func (d *Dispatcher) StartServer(ctx context.Context, wg *sync.WaitGroup) error 
 	mux.HandleFunc("/approvals/", func(w http.ResponseWriter, r *http.Request) {
 		d.handleApprovalResponse(ctx, w, r)
 	})
+	// Mid-run questions from the ask_human MCP tool. The long-poll handler owns
+	// its own request context: when the agent's HTTP client gives up, the handler
+	// must stop waiting too.
+	mux.HandleFunc("/questions", d.handleQuestions)
+	mux.HandleFunc("/questions/", d.handleQuestion)
 	mux.HandleFunc("/restart/", func(w http.ResponseWriter, r *http.Request) {
 		// Human references reach this route too (CDT-123, #1953), and '#' must be
 		// percent-encoded by the caller or it would be read as a URL fragment and
@@ -1977,7 +2233,7 @@ func (d *Dispatcher) poll(ctx context.Context, sc config.SourceConfig, adapter s
 			continue
 		}
 		d.dropNotified.Delete(task.ID)
-		d.fanOut(ctx, cell, adapter, task, persisted, matches, fanOutOpts{ownsInFlight: true})
+		d.fanOut(d.runContext(ctx), cell, adapter, task, persisted, matches, fanOutOpts{ownsInFlight: true})
 	}
 
 	// PR events (trigger.on: pr_*) ride the same poll cadence, after item
@@ -2414,7 +2670,7 @@ func (d *Dispatcher) dropOnceMatches(ctx context.Context, taskID string, matches
 // set when the workflow defines one). Fail-open: on a count error the match is
 // kept (the cap is a safety net, not a correctness guard).
 func (d *Dispatcher) dropCappedMatches(ctx context.Context, task model.InternalTask, matches []router.Match) ([]router.Match, []droppedMatch) {
-	limit := d.cfg.Settings.MaxAttempts
+	limit := d.config().Settings.MaxAttempts
 	if limit <= 0 {
 		return matches, nil
 	}
@@ -2444,7 +2700,7 @@ func (d *Dispatcher) dropCappedMatches(ctx context.Context, task model.InternalT
 // the workflow has no on_fail (e.g. the hatch-* escape hatches) — the cap still
 // stops re-dispatch, the item just keeps being polled harmlessly.
 func (d *Dispatcher) parkCappedTask(ctx context.Context, task model.InternalTask, workflowID string) {
-	hook := cappedTaskHook(d.cfg, workflowID)
+	hook := cappedTaskHook(d.config(), workflowID)
 	if hook == nil {
 		return
 	}
@@ -2606,7 +2862,7 @@ func (d *Dispatcher) writeOpencodeAgent(ctx context.Context, ac config.AgentConf
 	fmt.Fprintf(&b, "description: %s\n", ac.Description)
 	b.WriteString("mode: primary\n")
 	b.WriteString("permission:\n")
-	perms := agentPermissions(ac, d.cfg.Settings.LeastPrivilegeAgents)
+	perms := agentPermissions(ac, d.config().Settings.LeastPrivilegeAgents)
 	for _, tool := range agentTools {
 		fmt.Fprintf(&b, "  %s: %s\n", tool, perms[tool])
 	}
@@ -2668,7 +2924,7 @@ func (d *Dispatcher) registerAgentInConfig(workDir string, ac config.AgentConfig
 		"mode":        "primary",
 		"prompt":      "{file:./agents/" + ac.ID + ".md}",
 		"skills":      ac.Skills,
-		"permission":  permissionMap(ac, d.cfg.Settings.LeastPrivilegeAgents),
+		"permission":  permissionMap(ac, d.config().Settings.LeastPrivilegeAgents),
 	}
 
 	agents, _ := cfg["agent"].(map[string]any)
@@ -2690,8 +2946,29 @@ func (d *Dispatcher) registerAgentInConfig(workDir string, ac config.AgentConfig
 // keyed by name) under the "mcps" key, which CliRunner.Configure consumes. The
 // base map is never mutated — a shallow copy is returned only when there are
 // servers to inject, so MCP-less runners keep their original config untouched.
-func runnerConfigWithMCPs(base map[string]any, runnerMCPs, agentMCPs []model.MCPServer) map[string]any {
+//
+// The built-in "apiary" server (apiary mcp-serve) is appended unless the user
+// already declared one by that name, so ask_human is available to every agent
+// that can run an MCP client. Its MCP config carries only APIARY_SOCKET: the
+// per-run ids (instance/step/task) reach the server through the agent
+// subprocess's inherited environment instead, because this config is written
+// once per provider while the ids change on every run.
+func (d *Dispatcher) runnerConfigWithMCPs(base map[string]any, runnerMCPs, agentMCPs []model.MCPServer) map[string]any {
 	merged := model.MergeMCPServers(runnerMCPs, agentMCPs)
+	if srv, ok := d.questionMCPServer(); ok {
+		declared := false
+		for _, m := range merged {
+			if m.Name == srv.Name {
+				declared = true
+				break
+			}
+		}
+		if !declared {
+			// Copy before appending: MergeMCPServers may return one of its inputs,
+			// and appending to it would mutate the config slice the caller owns.
+			merged = append(append([]model.MCPServer{}, merged...), srv)
+		}
+	}
 	if len(merged) == 0 {
 		return base
 	}
@@ -2701,6 +2978,28 @@ func runnerConfigWithMCPs(base map[string]any, runnerMCPs, agentMCPs []model.MCP
 	}
 	out["mcps"] = merged
 	return out
+}
+
+// questionMCPServer builds the MCP entry that gives an agent the ask_human
+// tool, or reports false when it is disabled or the binary path is unknown.
+// os.Executable is used rather than "apiary" from PATH so a run always talks to
+// the same build as its daemon, even from a development tree.
+func (d *Dispatcher) questionMCPServer() (model.MCPServer, bool) {
+	cfg := d.config()
+	if cfg == nil || !cfg.Settings.Questions.IsEnabled() {
+		return model.MCPServer{}, false
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		aplog.Warn("questions: cannot resolve apiary executable, ask_human disabled: %v", err)
+		return model.MCPServer{}, false
+	}
+	return model.MCPServer{
+		Name:    "apiary",
+		Command: exe,
+		Args:    []string{"mcp-serve"},
+		Env:     map[string]string{"APIARY_SOCKET": SocketPath(config.DataDir(d.configFile))},
+	}, true
 }
 
 // injectRunnerSecurity folds a runner's sandbox and env-passthrough settings into
@@ -2751,13 +3050,14 @@ func workerRunConfig(wc config.WorkerConfig) map[string]any {
 // the per-agent semaphore, and persists the YAML file.
 // Supported fields: model, max_workers, runner.
 func (d *Dispatcher) UpdateAgentConfig(ctx context.Context, agentID, newModel, newRunner string, maxWorkers int) error {
+	cfg := d.config()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	var agent *config.AgentConfig
-	for i := range d.cfg.Agents {
-		if d.cfg.Agents[i].ID == agentID {
-			agent = &d.cfg.Agents[i]
+	for i := range cfg.Agents {
+		if cfg.Agents[i].ID == agentID {
+			agent = &cfg.Agents[i]
 			break
 		}
 	}
@@ -2768,9 +3068,9 @@ func (d *Dispatcher) UpdateAgentConfig(ctx context.Context, agentID, newModel, n
 	if newRunner != "" && newRunner != agent.Runner {
 		// Look up the runner config
 		var rc *config.RunnerConfig
-		for i := range d.cfg.Runners {
-			if d.cfg.Runners[i].ID == newRunner {
-				rc = &d.cfg.Runners[i]
+		for i := range cfg.Runners {
+			if cfg.Runners[i].ID == newRunner {
+				rc = &cfg.Runners[i]
 				break
 			}
 		}
@@ -2812,7 +3112,7 @@ func (d *Dispatcher) UpdateAgentConfig(ctx context.Context, agentID, newModel, n
 	// Persist to YAML (surgical update preserving env vars)
 	if d.configFile != "" {
 		diff := config.AgentDiff{ID: agentID, Model: newModel, Runner: newRunner, MaxWorkers: maxWorkers}
-		if err := d.cfg.ApplyAgentDiff(d.configFile, diff); err != nil {
+		if err := cfg.ApplyAgentDiff(d.configFile, diff); err != nil {
 			return fmt.Errorf("persisting config: %w", err)
 		}
 	}

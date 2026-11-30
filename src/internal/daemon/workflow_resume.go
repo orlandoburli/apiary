@@ -73,9 +73,10 @@ func resumableState(st, reason string) bool {
 
 // workflowByID resolves a workflow definition by id, covering both declared
 func (d *Dispatcher) workflowByID(id string) (config.WorkflowConfig, bool) {
-	for i := range d.cfg.Workflows {
-		if d.cfg.Workflows[i].ID == id {
-			return d.cfg.Workflows[i], true
+	cfg := d.config()
+	for i := range cfg.Workflows {
+		if cfg.Workflows[i].ID == id {
+			return cfg.Workflows[i], true
 		}
 	}
 	return config.WorkflowConfig{}, false
@@ -313,7 +314,7 @@ func (d *Dispatcher) taskForInstance(ctx context.Context, inst *db.WorkflowInsta
 // cellForInstance rebuilds the cell to resume against: a fresh poll when the
 // source supports it, otherwise a minimal cell from the stored id/title.
 func (d *Dispatcher) cellForInstance(ctx context.Context, inst *db.WorkflowInstance) model.SourceItem {
-	if adapter, ok := d.sources[inst.SourceID]; ok {
+	if adapter := d.source(inst.SourceID); adapter != nil {
 		if poller, ok := adapter.(source.TaskPoller); ok {
 			if c, err := poller.PollTask(ctx, inst.CellID); err == nil {
 				return c
@@ -322,4 +323,31 @@ func (d *Dispatcher) cellForInstance(ctx context.Context, inst *db.WorkflowInsta
 	}
 	title, _ := d.db.GetTaskTitle(ctx, inst.CellID)
 	return model.SourceItem{ID: inst.CellID, SourceID: inst.SourceID, Title: title}
+}
+
+// workflowFromSnapshot rebuilds an instance's definition from the snapshot
+// written when it started.
+//
+// It is the fallback for rehydration when the live config no longer defines the
+// workflow — removed or renamed by a hot reload. No current definition means
+// there is no current env to merge in, so this is exactly what the instance
+// began with.
+func (d *Dispatcher) workflowFromSnapshot(ctx context.Context, instanceID string) (config.WorkflowConfig, bool) {
+	if d.db == nil {
+		return config.WorkflowConfig{}, false
+	}
+	snapshot, err := d.db.GetWorkflowSnapshot(ctx, instanceID)
+	if err != nil {
+		aplog.Warn("snapshot %s: %v", instanceID, err)
+		return config.WorkflowConfig{}, false
+	}
+	if snapshot == "" {
+		return config.WorkflowConfig{}, false
+	}
+	var wf config.WorkflowConfig
+	if err := json.Unmarshal([]byte(snapshot), &wf); err != nil {
+		aplog.Warn("snapshot %s: decode: %v", instanceID, err)
+		return config.WorkflowConfig{}, false
+	}
+	return wf, true
 }

@@ -42,8 +42,8 @@ func (d *Dispatcher) workflowEngine() *workflow.Engine {
 			if req.CISourceID != "" {
 				return d.pollCIForLinkedPR(ctx, req)
 			}
-			adapter, ok := d.sources[req.SourceID]
-			if !ok {
+			adapter := d.source(req.SourceID)
+			if adapter == nil {
 				return source.CIStatus{}, fmt.Errorf("source %q not found", req.SourceID)
 			}
 			poller, ok := adapter.(source.CIStatusPoller)
@@ -56,8 +56,8 @@ func (d *Dispatcher) workflowEngine() *workflow.Engine {
 		}))
 		// Wire up blocker listing for wait_for steps with kind: dependency.
 		opts = append(opts, workflow.WithDependencyChecker(func(ctx context.Context, sourceID, sourceItemID, linkType string) ([]source.BlockerRef, error) {
-			adapter, ok := d.sources[sourceID]
-			if !ok {
+			adapter := d.source(sourceID)
+			if adapter == nil {
 				return nil, fmt.Errorf("source %q not found", sourceID)
 			}
 			lister, ok := adapter.(source.BlockerLister)
@@ -70,7 +70,7 @@ func (d *Dispatcher) workflowEngine() *workflow.Engine {
 		if d.db != nil {
 			store = pluginExportStore{Client: d.db, dispatcher: d}
 		}
-		d.engine = workflow.NewEngine(d.cfg, store, &wfStepExecutor{d: d}, opts...)
+		d.engine = workflow.NewEngine(d.config, store, &wfStepExecutor{d: d}, opts...)
 	})
 	return d.engine
 }
@@ -108,8 +108,17 @@ func (d *Dispatcher) rehydrateParkedApprovals(ctx context.Context) {
 		inst := instances[i]
 		wf, ok := d.workflowByID(inst.WorkflowID)
 		if !ok {
-			aplog.Warn("rehydrate parked approval %s: workflow %q no longer defined — leaving parked", inst.ID, inst.WorkflowID)
-			continue
+			// A hot reload can remove or rename a workflow while instances are
+			// parked on it. Each instance wrote its definition at start, so the
+			// run can still finish what it began instead of waiting forever for
+			// a workflow that will never come back.
+			var snapOK bool
+			wf, snapOK = d.workflowFromSnapshot(ctx, inst.ID)
+			if !snapOK {
+				aplog.Warn("rehydrate parked approval %s: workflow %q is no longer defined and the instance has no usable snapshot — leaving parked", inst.ID, inst.WorkflowID)
+				continue
+			}
+			aplog.Info("rehydrate parked approval %s: workflow %q is no longer defined; resuming from the instance's snapshot", inst.ID, inst.WorkflowID)
 		}
 		steps, err := d.db.ListStepRuns(ctx, inst.ID)
 		if err != nil {
@@ -155,8 +164,13 @@ func (d *Dispatcher) rehydrateParkedWaits(ctx context.Context) {
 		inst := instances[i]
 		wf, ok := d.workflowByID(inst.WorkflowID)
 		if !ok {
-			aplog.Warn("rehydrate parked wait %s: workflow %q no longer defined — leaving parked", inst.ID, inst.WorkflowID)
-			continue
+			var snapOK bool
+			wf, snapOK = d.workflowFromSnapshot(ctx, inst.ID)
+			if !snapOK {
+				aplog.Warn("rehydrate parked wait %s: workflow %q is no longer defined and the instance has no usable snapshot — leaving parked", inst.ID, inst.WorkflowID)
+				continue
+			}
+			aplog.Info("rehydrate parked wait %s: workflow %q is no longer defined; resuming from the instance's snapshot", inst.ID, inst.WorkflowID)
 		}
 		steps, err := d.db.ListStepRuns(ctx, inst.ID)
 		if err != nil {
@@ -181,9 +195,10 @@ func (d *Dispatcher) rehydrateParkedWaits(ctx context.Context) {
 // (handled by the engine as a step error if a marker is emitted).
 func (d *Dispatcher) newSpawner() workflow.WorkflowSpawner {
 	resolve := func(id string) (config.WorkflowConfig, bool) {
-		for i := range d.cfg.Workflows {
-			if d.cfg.Workflows[i].ID == id {
-				return d.cfg.Workflows[i], true
+		cfg := d.config()
+		for i := range cfg.Workflows {
+			if cfg.Workflows[i].ID == id {
+				return cfg.Workflows[i], true
 			}
 		}
 		return config.WorkflowConfig{}, false
@@ -262,9 +277,10 @@ func (d *Dispatcher) dispatchWorkflow(ctx context.Context, cell model.SourceItem
 // whose id equals the route id (a full multi-step definition), or a synthesized
 // single-step workflow for a plain route.
 func (d *Dispatcher) resolveWorkflow(match router.Match) config.WorkflowConfig {
-	for i := range d.cfg.Workflows {
-		if d.cfg.Workflows[i].ID == match.Route.ID {
-			return d.cfg.Workflows[i]
+	cfg := d.config()
+	for i := range cfg.Workflows {
+		if cfg.Workflows[i].ID == match.Route.ID {
+			return cfg.Workflows[i]
 		}
 	}
 	return config.WorkflowConfig{}
@@ -294,8 +310,8 @@ func (d *Dispatcher) checkApprovals(ctx context.Context) {
 		return
 	}
 	poll := func(sourceID, cellID string) (model.SourceItem, error) {
-		adapter, ok := d.sources[sourceID]
-		if !ok {
+		adapter := d.source(sourceID)
+		if adapter == nil {
 			return model.SourceItem{}, fmt.Errorf("source %q not found", sourceID)
 		}
 		poller, ok := adapter.(source.TaskPoller)
@@ -426,6 +442,7 @@ type wfStepExecutor struct {
 }
 
 func (x *wfStepExecutor) ExecuteStep(ctx context.Context, req workflow.StepRequest) workflow.StepResult {
+	cfg := x.d.config()
 	pseudoWorkerID := fmt.Sprintf("agent-%s", req.Step.Agent)
 	ra, ok := x.d.runners[pseudoWorkerID]
 	if !ok {
@@ -438,6 +455,12 @@ func (x *wfStepExecutor) ExecuteStep(ctx context.Context, req workflow.StepReque
 	}
 
 	env := withMemoryDir(withInputEnv(stepEnv(req.Agent, req.WorkflowEnv, req.Step.Env), req.Inputs), x.d.memDir)
+	env = x.d.withQuestionEnv(env, req)
+
+	// Whatever ends the run — success, failure, stall, timeout or a cancelled
+	// step — no process remains to receive an answer, so the question must stop
+	// appearing in the dashboard. Deferred so it covers every return path.
+	defer x.expireStepQuestions(ctx, req)
 
 	rr := model.RunRequest{
 		Cell:               req.Cell,
@@ -450,10 +473,29 @@ func (x *wfStepExecutor) ExecuteStep(ctx context.Context, req workflow.StepReque
 		SummaryPrompt:      req.Step.SummaryPrompt,
 		StepID:             req.Step.ID,
 		WorkflowInstanceID: req.InstanceID,
-		WorkingDir:         x.d.cfg.ResolveWorkingDir(req.Agent, req.WorkflowWorkingDir, req.Step.WorkingDir),
+		WorkingDir:         cfg.ResolveWorkingDir(req.Agent, req.WorkflowWorkingDir, req.Step.WorkingDir),
 		Env:                env,
-		Timeout:            x.d.cfg.Settings.TaskTimeoutDuration(),
-		StallTimeout:       x.d.cfg.Settings.StallTimeoutDuration(),
+		Timeout:            cfg.Settings.TaskTimeoutDuration(),
+		StallTimeout:       cfg.Settings.StallTimeoutDuration(),
+	}
+
+	// Tell the stall watchdog when this run is blocked on a human rather than
+	// wedged. The question row is the only evidence of that: the agent is inside
+	// the ask_human tool call and emits nothing. A short timeout keeps a sick DB
+	// from delaying the watchdog, and an error answers false on purpose — an
+	// unreadable question table must not pin a run open, and task_timeout still
+	// bounds the step.
+	if x.d.db != nil {
+		rr.WaitingOnHuman = func() bool {
+			qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			pending, err := x.d.db.HasPendingQuestion(qctx, req.InstanceID, req.Step.ID)
+			if err != nil {
+				aplog.Debug("step %s: check pending question: %v", req.Step.ID, err)
+				return false
+			}
+			return pending
+		}
 	}
 
 	if x.d.logger != nil {
@@ -678,6 +720,27 @@ func (x *wfStepExecutor) ExecuteStep(ctx context.Context, req workflow.StepReque
 	}
 }
 
+// expireStepQuestions closes the questions a finished step left pending. It runs
+// on its own context: the step's ctx is usually cancelled by the time a run
+// exits, and cancelling the cleanup would leave the dashboard offering a
+// question nobody can answer. Failure is logged, never propagated — expiring a
+// stale question is housekeeping and must not decide the step's outcome.
+func (x *wfStepExecutor) expireStepQuestions(ctx context.Context, req workflow.StepRequest) {
+	if x.d.db == nil || req.InstanceID == "" || req.Step.ID == "" {
+		return
+	}
+	qctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	n, err := x.d.db.ExpireStepQuestions(qctx, req.InstanceID, req.Step.ID)
+	if err != nil {
+		aplog.Debug("step %s: expire pending questions: %v", req.Step.ID, err)
+		return
+	}
+	if n > 0 {
+		aplog.Info("step %s: expired %d unanswered question(s) left by the finished run", req.Step.ID, n)
+	}
+}
+
 // beginExecution creates the task_executions row for a step run, or returns nil
 // when no run-history DB is configured. The attempt number continues the cell's
 // execution history so retries/steps accumulate rather than reset.
@@ -785,7 +848,7 @@ func sourceItemFromBinding(task model.InternalTask, b model.SourceBinding) model
 
 func (s *wfSideEffects) StateLock(ctx context.Context, task model.InternalTask, bindings []model.SourceBinding) error {
 	for _, b := range bindings {
-		adapter := s.d.sources[b.SourceID]
+		adapter := s.d.source(b.SourceID)
 		if adapter == nil {
 			aplog.Error("task %s: no adapter for source %q (state_lock)", task.ID, b.SourceID)
 			continue
@@ -800,7 +863,7 @@ func (s *wfSideEffects) StateLock(ctx context.Context, task model.InternalTask, 
 
 func (s *wfSideEffects) PostComment(ctx context.Context, task model.InternalTask, bindings []model.SourceBinding, comment string) error {
 	for _, b := range bindings {
-		adapter := s.d.sources[b.SourceID]
+		adapter := s.d.source(b.SourceID)
 		if adapter == nil {
 			aplog.Error("task %s: no adapter for source %q (post_comment)", task.ID, b.SourceID)
 			continue
@@ -827,8 +890,8 @@ func (s *wfSideEffects) PostComment(ctx context.Context, task model.InternalTask
 // linked yet is neither — it is workflow.ErrPRNotLinked, which keeps the wait
 // pending until a step reports one.
 func (d *Dispatcher) pollCIForLinkedPR(ctx context.Context, req workflow.CIStatusRequest) (source.CIStatus, error) {
-	adapter, ok := d.sources[req.CISourceID]
-	if !ok {
+	adapter := d.source(req.CISourceID)
+	if adapter == nil {
 		return source.CIStatus{}, fmt.Errorf("ci_source %q is not a configured source: %w", req.CISourceID, source.ErrUnsupported)
 	}
 	poller, ok := adapter.(source.PRCIStatusPoller)
@@ -889,7 +952,7 @@ func (s *wfSideEffects) ApplyHook(ctx context.Context, task model.InternalTask, 
 	defer cancel()
 
 	for _, b := range bindings {
-		adapter := s.d.sources[b.SourceID]
+		adapter := s.d.source(b.SourceID)
 		if adapter == nil {
 			aplog.Error("task %s: no adapter for source %q (apply_hook)", task.ID, b.SourceID)
 			continue
@@ -926,8 +989,8 @@ func (s *wfSideEffects) ApplyHook(ctx context.Context, task model.InternalTask, 
 	// on_complete, task-level hooks, and the failure-cap park), so this is the
 	// single choke point. Fired once per label per hook, not per binding.
 	var notifCfg *config.NotificationsConfig
-	if s.d.cfg != nil {
-		notifCfg = s.d.cfg.Notifications
+	if cfg := s.d.config(); cfg != nil {
+		notifCfg = cfg.Notifications
 	}
 	if matched := matchedEscalationLabels(notifCfg, hook.AddLabels); len(matched) > 0 {
 		ev := escalationEvent{
@@ -963,7 +1026,7 @@ func (s *wfSideEffects) MaterializeChild(ctx context.Context, parent model.Inter
 	}
 	// A sub-issue belongs under exactly one parent item; anchor under the first.
 	b := parentBindings[0]
-	adapter := s.d.sources[b.SourceID]
+	adapter := s.d.source(b.SourceID)
 	if adapter == nil {
 		return fmt.Errorf("materialize child %s: no adapter for source %q", child.ID, b.SourceID)
 	}
@@ -1081,6 +1144,29 @@ func stepEnv(agent config.AgentConfig, wfEnv, stepEnv map[string]string) map[str
 	for k, v := range stepEnv {
 		env[k] = v
 	}
+	return env
+}
+
+// withQuestionEnv exports the run identity the ask_human MCP tool needs. The
+// values are applied after the explicit env layers because they describe this
+// particular run: a stale APIARY_INSTANCE_ID (an inherited process value, or a
+// deliberate override) would file a question against the wrong instance and hide
+// who is actually blocked. APIARY_SOCKET points the MCP server at this project's
+// daemon.
+// withQuestionEnv gives the run what the ask_human tool needs: the socket to
+// reach this daemon, and the identity of the run, step and task the question
+// belongs to.
+//
+// These overwrite whatever the env layers below produced. That is deliberate:
+// a question is only meaningful attached to the run that asked it, and an
+// operator-set APIARY_TASK_ID would silently point the answer at another task.
+// The socket is likewise this daemon's, not whatever PATH or an older env var
+// might suggest.
+func (d *Dispatcher) withQuestionEnv(env map[string]string, req workflow.StepRequest) map[string]string {
+	env["APIARY_SOCKET"] = SocketPath(config.DataDir(d.configFile))
+	env["APIARY_INSTANCE_ID"] = req.InstanceID
+	env["APIARY_STEP_ID"] = req.Step.ID
+	env["APIARY_TASK_ID"] = req.TaskID
 	return env
 }
 

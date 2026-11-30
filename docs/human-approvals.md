@@ -57,13 +57,24 @@ Exit codes make the commands scriptable:
 
 ### Answering from the dashboard
 
-On a parked instance — in the task detail or the workflow monitor:
+On a parked instance — in the task detail or the workflow monitor — `a` opens
+the decision sheet: the step's question, the answers it offers, any declared
+fields, and a reason box. `y` and `n` open the same sheet with an approve or
+reject answer preselected, so a reason is always available.
 
 | Key | Action |
 |---|---|
-| `y` | approve (opens the form instead when the step declares fields) |
-| `n` | reject |
-| `a` | open the form |
+| `a` | open the decision sheet |
+| `y` / `n` | open it with approve / reject preselected |
+| `↑` / `↓` | move between rows; at a section edge, into the next section |
+| `←` / `→` or `1`-`9` | choose an answer |
+| `tab` / `shift+tab` | move between Answers, Fields and Reason |
+| `enter` | on an answer: select it; on a field or the reason: submit |
+| `ctrl+s` | submit from anywhere |
+| `esc` | cancel — nothing is recorded |
+
+The reason is optional. Whatever you type there is recorded with the answer and
+reaches the workflow as `${{ memory.approval_feedback }}`.
 
 ## Asking a question, not just yes/no
 
@@ -101,9 +112,10 @@ decides what runs next:
   if: ${{ memory.strategy == 'full' }}
 ```
 
-In the dashboard, `a` opens a form: arrow keys move between fields, a choice is
-selected with `←`/`→` or its number, a boolean toggles with space, `⏎` approves,
-`^r` rejects, `esc` cancels.
+In the dashboard those fields appear in the same decision sheet: `tab` moves
+to the Fields section, a choice is picked with `←`/`→` or its number, a boolean
+toggles with space, and `ctrl+s` submits. The sheet's own keys are listed under
+[Answering from the dashboard](#answering-from-the-dashboard).
 
 From the CLI, fields are prompted for on a terminal and passed as flags off one:
 
@@ -122,6 +134,52 @@ unattended approval fails fast instead of hanging on stdin.
 A **rejection never collects fields**. Refusing a change should not require
 filling in its change ticket; only `--comment` is recorded, as
 `memory.approval_feedback`.
+
+## Answers the workflow defines
+
+`approve` and `reject` are only the default. A gate can offer any answers it
+likes, and each answer says what it does — there is no fixed list of kinds:
+
+```yaml
+- id: review
+  type: approval
+  message: Release 2.4 is staged. How should it go out?
+  outcomes:
+    - value: approve            # continues; later steps can branch on it
+      label: Ship it
+    - value: rework
+      label: Needs another pass
+      goto: implement           # resets `implement` and everything after it
+    - value: abort
+      fail: true                # the rejection path: on_reject / on_fail apply
+  timeout: 24h
+```
+
+- An outcome with no routing keys simply continues. Later steps branch on
+  `${{ memory.approval_outcome }}`, which is how a "ship early" answer can skip
+  a step that a normal approval runs.
+- `fail: true` ends the gate the way a rejection always has, so rejection loops
+  and failure hooks keep working unchanged.
+- `goto:` continues at a named step, resetting it and everything downstream. A
+  backward target re-enters the gate on a new attempt — that is how a "needs
+  rework" answer loops.
+
+Leaving `outcomes:` out keeps the implicit pair: `approve` continues, `reject`
+fails.
+
+### The reason
+
+Every answer may carry a reason. It is optional everywhere, is recorded with
+the response, and reaches the workflow as `${{ memory.approval_feedback }}` —
+the same field the CLI has always filled with `--comment`.
+
+```bash
+apiary approve wf-8a31:review --outcome rework --comment "Missing the migration"
+apiary reject  wf-8a31:review --comment "Not this release"
+```
+
+An outcome that is not declared by the gate is refused, so an invented answer
+can never reach the workflow.
 
 ## Multi-party gates
 
@@ -233,3 +291,9 @@ The execution timeline records `approval.requested`, `approval.reminder`,
 `approval.escalated`, `approval.granted`, `approval.rejected`, and
 `approval.timed_out`. Actor, channel, feedback, form values, request identity, and
 escalation targets are retained in redacted event metadata.
+
+## See also
+
+An approval is a gate the workflow declares ahead of time. When a *running*
+agent needs an answer it did not know it would need, it asks through
+[agent questions](agent-questions.md) instead.

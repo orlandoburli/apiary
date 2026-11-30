@@ -299,11 +299,12 @@ func (d *Dispatcher) RunWorkflowManual(ctx context.Context, req ManualRunRequest
 // workflowIDs returns every configured workflow id, sorted — the "did you mean"
 // list on an unknown id.
 func (d *Dispatcher) workflowIDs() []string {
-	if d.cfg == nil {
+	cfg := d.config()
+	if cfg == nil {
 		return nil
 	}
-	ids := make([]string, 0, len(d.cfg.Workflows))
-	for _, wf := range d.cfg.Workflows {
+	ids := make([]string, 0, len(cfg.Workflows))
+	for _, wf := range cfg.Workflows {
 		if wf.ID != "" {
 			ids = append(ids, wf.ID)
 		}
@@ -416,7 +417,10 @@ func (d *Dispatcher) discoverItem(ctx context.Context, ref, sourceID string) (mo
 	if err != nil {
 		return model.SourceItem{}, nil, err
 	}
-	adapter := d.sources[id]
+	adapter := d.source(id)
+	if adapter == nil {
+		return model.SourceItem{}, nil, fmt.Errorf("%w: %q", ErrUnknownSource, id)
+	}
 
 	cell, err := adapter.(source.TaskPoller).PollTask(ctx, strings.TrimSpace(ref))
 	if err != nil {
@@ -441,7 +445,7 @@ func (d *Dispatcher) discoverItem(ctx context.Context, ref, sourceID string) (mo
 
 // manualSource returns the configured, connected source with this id.
 func (d *Dispatcher) manualSource(id string) (source.Adapter, error) {
-	if adapter, ok := d.sources[id]; ok {
+	if adapter := d.source(id); adapter != nil {
 		return adapter, nil
 	}
 	return nil, fmt.Errorf("%w: %q (configured: %s)", ErrUnknownSource, id, strings.Join(d.sourceIDs(), ", "))
@@ -467,8 +471,8 @@ func (d *Dispatcher) manualSourceForDiscovery(sourceID string) (string, error) {
 	}
 
 	var candidates []string
-	for _, sc := range d.cfg.Sources {
-		if adapter, ok := d.sources[sc.ID]; ok {
+	for _, sc := range d.config().Sources {
+		if adapter := d.source(sc.ID); adapter != nil {
 			if _, ok := adapter.(source.TaskPoller); ok {
 				candidates = append(candidates, sc.ID)
 			}
@@ -488,11 +492,12 @@ func (d *Dispatcher) manualSourceForDiscovery(sourceID string) (string, error) {
 
 // sourceIDs returns every configured source id, sorted.
 func (d *Dispatcher) sourceIDs() []string {
-	if d.cfg == nil {
+	cfg := d.config()
+	if cfg == nil {
 		return nil
 	}
-	ids := make([]string, 0, len(d.cfg.Sources))
-	for _, sc := range d.cfg.Sources {
+	ids := make([]string, 0, len(cfg.Sources))
+	for _, sc := range cfg.Sources {
 		ids = append(ids, sc.ID)
 	}
 	sort.Strings(ids)
@@ -506,12 +511,12 @@ func (d *Dispatcher) sourceIDs() []string {
 //
 // sourceID, when set, restricts the scan to that source.
 func (d *Dispatcher) fetchCell(ctx context.Context, cellID, sourceID string) (model.SourceItem, source.Adapter, bool) {
-	for _, sc := range d.cfg.Sources {
+	for _, sc := range d.config().Sources {
 		if sourceID != "" && sc.ID != sourceID {
 			continue
 		}
-		adapter, ok := d.sources[sc.ID]
-		if !ok {
+		adapter := d.source(sc.ID)
+		if adapter == nil {
 			continue
 		}
 		poller, ok := adapter.(source.TaskPoller)

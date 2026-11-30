@@ -77,27 +77,92 @@ how long ago the data was last loaded, so you always know how fresh it is.
 Contextual help in the footer shows which keys are available in the current
 view.
 
+### Choosing the metrics window
+
+The Overview and Workflows tabs measure over a window you choose, and both use
+the same one, so the two tabs always describe the same stretch of time. Press
+`w` on either tab to cycle it:
+
+| Window | Covers |
+|--------|--------|
+| `last 7 days` (default) | the last 168 hours |
+| `last 30 days` | the last 720 hours |
+| `last 90 days` | the last 2,160 hours |
+| `all time` | everything the store holds |
+
+Every header names the window it is showing — `Finished (last 30 days)`,
+`Durations (all time)`, `WORKFLOWS · last 90 days`, `no finished runs last 30
+days` — so no figure appears without the period it was measured over. "All
+time" covers the whole history the store holds, starting at the first recorded
+execution.
+
+The key is scoped to the screen: on the Logs tab `w` toggles word wrap, and in
+the Agents detail view it cycles an agent's `max_workers`, exactly as before.
+
 ## The tabs
 
 ### Overview
 
-Your at-a-glance health check. Use this tab to answer "is everything moving?"
+Your at-a-glance health check: what the hive is doing right now, and how long
+its work takes.
+
+**Live** — present tense, not tied to the selected window:
 
 - **Status** — dispatcher health indicator (Healthy / Degraded / Unknown) with a live glyph.
-- **Uptime** — how long the dispatcher has been running.
 - **Concurrency** — worker pool size (configured in `apiary.yaml`).
-- **Active Agents** — agents that have processed work in the last hour.
-- **Running** — how many tasks are being worked on this instant.
+- **Agents** — each agent's running workers over its configured maximum, plus how many agents have run in the last hour.
+- **Running** — how many task executions are being worked on this instant.
 - **Queued** — tasks that failed and are waiting to be retried automatically.
-- **Completed / Failed** — how much work finished today, and how much didn't.
-- **Success Rate** — the share of today's work that succeeded. A sudden drop is
-  your cue to check the Logs tab.
-- **Avg Duration** and **Throughput** — how long tasks take and how fast they're
-  clearing, so you can spot slowdowns.
+- **Approvals** — decisions parked on a human, with a shortcut to list them.
 
-Counts like Completed, Failed, Success Rate and Avg Duration cover **today**
-(since midnight) and reset each day. Running and Queued are live right-now
-numbers.
+**Finished** — how much finished in the selected window, and how long it took:
+
+```
+Finished (last 7 days):  114 runs · 105 tasks done · 9 failed
+Durations (last 7 days):
+  Wall:    p50 4.4h · p90 22.5h · max 47.8h
+  Active:  p50 51m · p90 2.6h · max 13h
+  Agents:  p50 9.8m · p90 30m  (1306 runs)
+```
+
+- **Wall** — how long a workflow run took end to end, from creation to finish,
+  **waiting included**.
+- **Active** — how much of that time something was actually executing: the
+  union of the run's step intervals. Approvals, CI waits and other parked time
+  are not steps, so they do not appear here, and steps that ran in parallel are
+  counted once rather than twice.
+- **Agents** — how long a single agent run (one process) took. The other two are
+  about whole workflows; this one is about the unit a task spends its time in.
+
+`Wall` and `Active` sit next to each other because the **gap between them is
+the information**: a workflow that spends most of its life waiting for a person
+has a high wall and a low active time, while one that is genuinely slow has both
+high. One figure without the other says very little.
+
+The figures are **percentiles, not averages**. Run durations are heavy-tailed —
+a handful of runs parked for most of a day can drag a mean far above anything
+you will typically experience — so a mean describes no run in particular. `p50`
+is the typical run, `p90` is the slow tail, and `max` is the worst one. On a
+narrow terminal the lines drop `max` first and then the p90s; the wall/active
+pair and the sample sizes always stay.
+
+The counts are **sample sizes now**, not the headline: `114 runs` is the N behind
+the wall and active distributions, and `(1306 runs)` is the N behind the agent
+distribution. A percentile without its sample size is not interpretable. The
+task split (`105 done · 9 failed`) is kept because a failure is still the thing
+to notice; it comes from the task registry, so a retried task is one task that
+eventually finished, not a failure plus a success.
+
+A window with no finished runs says so (`no finished runs last 7 days`) rather
+than printing zeros, and a failed durations query says the figures are
+unavailable rather than implying nothing ran. Everything here covers the
+**selected metrics window** (see
+[Choosing the metrics window](#choosing-the-metrics-window)); the box title and
+each header name it.
+
+**Metrics help.** Press `H` for an in-place explanation of these figures: what
+the window covers, how wall differs from active, and what `p50`, `p90`, `max`
+and `N` mean. It scrolls on a short terminal; `H` or `Esc` closes it.
 
 **Running** counts the task executions the database still marks as running.
 That is not the same as the number of processes actually working: a process
@@ -107,8 +172,8 @@ of those executions are provably alive and which are stale.
 
 #### Resources
 
-Below the counters, a **Resources** section reports what the hive costs on this
-machine right now:
+At the bottom of the tab, a **Resources** section reports what the hive costs on
+this machine right now:
 
 ```
 Hive:     12.3% CPU  412.5 MiB  14 processes
@@ -255,17 +320,28 @@ in the workflow monitor. Answer it there:
 
 | Key | Action |
 |---|---|
-| `y` | approve — or open the form, when the step declares fields |
-| `n` | reject |
-| `a` | open the form |
+| `a` | open the decision sheet |
+| `y` / `n` | open it with approve / reject preselected |
 
-The form renders the step's declared fields: `↑` / `↓` move between them, a
-choice is selected with `←` / `→` or its number, a boolean toggles with space,
-`Enter` approves, `Ctrl+R` rejects, `Esc` cancels. Submitted values reach the
-workflow as `${{ memory.<field> }}`.
+The sheet shows the question, the answers the workflow offers (not just
+yes/no), any declared fields, and a reason box:
+
+| Key | Action |
+|---|---|
+| `↑` / `↓` | move between rows; at a section edge, into the next section |
+| `←` / `→` or `1`-`9` | choose an answer |
+| `tab` / `shift+tab` | move between Answers, Fields and Reason |
+| `enter` | on an answer: select it; on a field or the reason: submit |
+| `ctrl+s` | submit from anywhere |
+| `esc` | cancel — nothing is recorded |
+
+The reason is optional and is always offered. Submitted values reach the
+workflow as `${{ memory.<field> }}`, the chosen answer as
+`${{ memory.approval_outcome }}`, and the reason as
+`${{ memory.approval_feedback }}`.
 
 The result is reported in the banner — including a refusal, such as a gate
-someone else has already answered. Rejecting never asks for the fields.
+someone else has already answered. A failing answer never asks for the fields.
 
 The same requests are answerable from the terminal with `apiary approvals`; see
 [Human-in-the-loop approvals](human-approvals.md).
@@ -534,6 +610,51 @@ where you are. This is the first place to look when the Overview tab shows
 failures.
 
 ![Logs tab](screenshots/logs.png)
+
+### Workflows
+
+The workflows your config defines, and **how long their runs take**. The left
+list shows every workflow with a compact second line: the number of finished
+runs and the two median durations, active over wall (`114 · 54m/4.4h`). A
+workflow with no finished run in the window says so (`no runs last 7 days`)
+instead of showing a row of zeros.
+
+Select a workflow with `↑` / `↓` to see its steps on the right. The line under
+the title is the full comparison:
+
+```
+114 runs · active p50 54m · p90 2.6h · max 13h — wall p50 4.4h · p90 21.5h · max 47.8h
+```
+
+**Wall** is the life of a run from creation to finish, waiting included.
+**Active** is the time something was actually executing: the union of the
+instance's step intervals, so approvals, CI waits and other parked time are
+excluded, and steps that ran in parallel are counted once rather than twice. The
+gap between the two is the point of showing them side by side — a workflow that
+spends most of its life waiting for a person has a high wall and a low active
+time, while one that is genuinely slow has both high.
+
+The figures are **percentiles, not averages**. Run durations are heavy-tailed —
+one workflow in this hive has a mean of 481 minutes over a p50 of 261 — and a
+mean describes no run in particular. `p50` is the typical run, `p90` is the slow
+tail, and `max` is the worst one. On a narrow terminal the line drops `max`
+first and then the p90s; the run count and the active/wall distinction always
+stay, because they are what the line exists to compare. Press `H` for the same
+in-place explanation the Overview offers (`H` or `Esc` to close).
+
+Each step that ran gets its own line with its own distribution
+(`ran 3 · p50 1.0m · p90 5.0m`). A step's duration is its wall interval —
+started to finished — so there is no active/wall pair to draw for it. Steps
+nobody reached show no line at all.
+
+The durations cover the **selected metrics window** — the same one the Overview
+uses (see [Choosing the metrics window](#choosing-the-metrics-window)) — and
+count runs that **finished** in it, however long they took to get there, so a
+run that started before the window is still measured. Press `w` to change the
+window, `Enter` / `→` to move into the step list, `Esc` / `←` to come back, and
+`j` / `k` to move between steps. If the durations query fails, the definitions
+still show and the figures are marked *metrics unavailable* rather than reading
+as zero.
 
 ## Troubleshooting
 

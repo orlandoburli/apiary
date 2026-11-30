@@ -161,7 +161,16 @@ type spinnerTickMsg time.Time
 // Each *DataMsg carries the result of a background query. They are produced by
 // commands (goroutines) and consumed by Update (event loop), never sharing
 // memory with the model directly.
-type overviewDataMsg struct{ data OverviewTab }
+type overviewDataMsg struct {
+	data OverviewTab
+	// window and since are the window the figures were measured over. Update
+	// drops a result whose window the operator has already cycled away from,
+	// so the figures on screen always belong to the window the header names.
+	// since is the exact lower bound handed to the store, which is what makes
+	// that agreement checkable rather than inferred.
+	window MetricsWindow
+	since  time.Time
+}
 type tasksDataMsg struct {
 	items    []TaskItem
 	filter   string    // key of the list filter the page was queried with
@@ -261,7 +270,17 @@ type agentTaskLogsMsg struct {
 }
 type logsDataMsg struct{ logs []LogEntry }
 type usageDataMsg struct{ data UsageTab }
-type workflowsConfigMsg struct{ workflows []WorkflowConfigItem }
+type workflowsConfigMsg struct {
+	workflows []WorkflowConfigItem
+	// metricsUnavailable is set when the durations query failed. The rows
+	// still render; only the figures are withheld.
+	metricsUnavailable bool
+	// window and since are the window the durations were measured over, so a
+	// result for a window the operator has cycled past can be dropped and the
+	// summary always describes the window the header names.
+	window MetricsWindow
+	since  time.Time
+}
 type workflowMonitorMsg struct {
 	taskID    string
 	instances []*WorkflowInstanceItem // all instances for the task, newest-first
@@ -297,6 +316,7 @@ func (a *App) Init() tea.Cmd {
 		tea.EnterAltScreen,
 		a.fetchActiveTab(),
 		a.fetchWorkflowsConfig(),
+		a.fetchQuestions(),
 		tickCmd(),
 		spinnerTickCmd(),
 	)
@@ -350,6 +370,12 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a.answerApproval(msg.req, msg.key)
 
+	case questionsMsg:
+		return a.handleQuestionsMsg(msg)
+
+	case questionAnsweredMsg:
+		return a.handleQuestionAnswered(msg)
+
 	case noticeMsg:
 		// Show the banner and refresh straight away: a restart that dispatched
 		// work has already created the instance the user is looking for.
@@ -359,9 +385,11 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.fetchActiveTab()
 
 	case tickMsg:
-		// Re-query the active tab and schedule the next tick.
+		// Re-query the active tab, poll questions, and schedule the next tick.
+		// Questions are polled on every tab: a blocked agent may be on a tab the
+		// operator is not looking at.
 		a.model.tickCount++
-		return a, tea.Batch(a.fetchActiveTab(), tickCmd())
+		return a, tea.Batch(a.fetchActiveTab(), a.fetchQuestions(), tickCmd())
 
 	case spinnerTickMsg:
 		// Advance the loading-spinner animation and keep the fast tick alive. The
@@ -371,6 +399,13 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, spinnerTickCmd()
 
 	case overviewDataMsg:
+		// A result for a window the operator has already cycled away from is
+		// stale: applying it would print figures under a header naming another
+		// stretch of time. The `w` press already asked for its own fetch, so
+		// dropping this one costs nothing but a moment of old numbers.
+		if msg.window != a.model.metricsWindow {
+			break
+		}
 		if a.model.overviewTab != nil {
 			*a.model.overviewTab = msg.data
 		}
@@ -575,8 +610,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.model.lastRefresh = time.Now()
 
 	case workflowsConfigMsg:
+		// Same rule as the Overview: figures from a window the operator has
+		// cycled past must not appear under the new window's summary.
+		if msg.window != a.model.metricsWindow {
+			break
+		}
 		if a.model.workflowsTab != nil {
 			a.model.workflowsTab.Workflows = msg.workflows
+			a.model.workflowsTab.MetricsUnavailable = msg.metricsUnavailable
 		}
 		a.model.loading = false
 		a.model.lastRefresh = time.Now()
@@ -759,6 +800,30 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
+	// A question sheet owns every key while it is open, including `?` (which
+	// cycles the queue). It sits above the picker so answering can interrupt a
+	// half-finished picker; the picker resumes underneath when the sheet closes.
+	if a.model.questionActive {
+		return a.handleQuestionSheetKey(key)
+	}
+
+	// The metrics help overlay owns every key while it is open, above `?` and
+	// the other overlays: a reading modal that let a keystroke through would
+	// move the tab underneath it.
+	if a.model.metricsHelpActive {
+		return a.handleMetricsHelpKey(key)
+	}
+
+	// `?` opens the question queue when a badge is what auto-open left behind.
+	// It is checked here, above the picker and approval guards, so the badge's
+	// promise holds even while those overlays own the other keys — except where
+	// `?` is legitimate text: a typed filter returns above, and the approval
+	// sheet's text rows are left to take the keystroke themselves.
+	if key == "?" && len(a.model.pendingQuestions) > 0 && !a.approvalCapturesText() {
+		a.openNextQuestion()
+		return a, nil
+	}
+
 	// The workflow picker owns every key while it is open, like the confirm modal.
 	if a.model.pickerActive {
 		return a.handleWorkflowPickerKey(key)
@@ -770,6 +835,16 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// the dashboard), o (open the task in a browser), t, or p instead of typing.
 	if a.model.approvalActive {
 		return a.handleApprovalFormKey(key)
+	}
+
+	// `H` explains the duration figures on the two tabs that print them. It sits
+	// below every overlay guard for the same reason the other single-letter
+	// bindings do: a letter typed into a filter or a form field must never be
+	// read as a shortcut. overlayOwnsKeys also covers the confirm modal, whose
+	// guard is further down.
+	if key == "H" && metricsHelpTab(a.model.ActiveTab()) && !a.overlayOwnsKeys() {
+		a.openMetricsHelp()
+		return a, nil
 	}
 
 	if key == "q" {
@@ -954,11 +1029,27 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.model.loading = true
 		return a, a.fetchActiveTab()
 	case "w":
-		// Toggle line-wrap in the Logs tab.
-		if a.model.ActiveTab() == "Logs" && a.model.logsTab != nil {
-			a.model.logsTab.Wrap = !a.model.logsTab.Wrap
-			a.model.logsTab.HScroll = 0
-			a.model.logsTab.Scrolled = 0
+		switch a.model.ActiveTab() {
+		case "Logs":
+			// Toggle line-wrap in the Logs tab.
+			if a.model.logsTab != nil {
+				a.model.logsTab.Wrap = !a.model.logsTab.Wrap
+				a.model.logsTab.HScroll = 0
+				a.model.logsTab.Scrolled = 0
+			}
+		case "Overview", "Workflows":
+			// Cycle the metrics look-back and refetch the tab on screen. Both
+			// tabs read one window, so the choice follows you across them.
+			//
+			// The key is free here: `w` is line-wrap only on Logs, and
+			// max_workers only in the Agents detail view — both of which claim
+			// it before this switch (Logs in this branch, Agents in
+			// handleAgentSubViewKey). Every overlay — filter, picker, confirm,
+			// approval, question — returns even earlier, so a `w` typed into a
+			// form or filter never lands here.
+			a.model.metricsWindow = a.model.metricsWindow.Next()
+			a.model.loading = true
+			return a, a.fetchActiveTab()
 		}
 	case "b":
 		// Toggle the board. Only the list→board direction reaches this switch;
@@ -2379,13 +2470,16 @@ func approvalActor() string {
 // It reports what the daemon said. The previous version discarded the response
 // entirely, so a refusal — an unauthorized actor, a missing required field, a
 // gate someone else had already answered — looked exactly like success.
-func (a *App) approvalResponseCmd(requestID, decision string, values map[string]any, feedback string) tea.Cmd {
+func (a *App) approvalResponseCmd(requestID, decision, outcome string, values map[string]any, feedback string) tea.Cmd {
 	return func() tea.Msg {
 		actor := approvalActor()
 		payload := map[string]any{
 			"decision":        decision,
 			"actor":           actor,
-			"idempotency_key": fmt.Sprintf("dashboard:%s:%s:%s", requestID, actor, decision),
+			"idempotency_key": fmt.Sprintf("dashboard:%s:%s:%s", requestID, actor, outcome),
+		}
+		if outcome != "" {
+			payload["outcome"] = outcome
 		}
 		if len(values) > 0 {
 			payload["values"] = values
@@ -2662,10 +2756,27 @@ func (a *App) fetchWorkflowStepLogs(cellID, stepID string, from, to *time.Time, 
 	}
 }
 
-// fetchWorkflowsConfig fetches workflow definitions from the local config (no IPC needed).
+// fetchWorkflowsConfig fetches workflow definitions from the local config and
+// enriches them with how long their runs took in the selected window.
+//
+// The two reads are deliberately independent: the tab's primary job is showing
+// what the config defines, so a locked, missing or slow database must cost it
+// the figures, not the rows. The durations query is bounded like every other tab
+// query, and a workflow or step with no finished run simply has no distribution
+// to show.
 func (a *App) fetchWorkflowsConfig() tea.Cmd {
 	cfg := a.cfg
+	dbConn := a.dbConn
+	// Captured on the event loop; the goroutine must not read the model. Sent
+	// back in the message so a stale window's durations are dropped rather than
+	// printed under a header naming another window.
+	window := a.model.metricsWindow
 	return func() tea.Msg {
+		// One clock reading for the whole fetch: the start handed to the store
+		// and the start the message carries back must be the same instant, or
+		// the header could claim a window the figures were not measured over.
+		since := window.Start(time.Now())
+
 		var items []WorkflowConfigItem
 		if cfg != nil {
 			for _, wf := range cfg.Workflows {
@@ -2689,7 +2800,47 @@ func (a *App) fetchWorkflowsConfig() tea.Cmd {
 				items = append(items, item)
 			}
 		}
-		return workflowsConfigMsg{workflows: items}
+
+		msg := workflowsConfigMsg{workflows: items, window: window, since: since}
+		if dbConn == nil {
+			msg.metricsUnavailable = true
+			return msg
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+		defer cancel()
+
+		// A zero since is all time; the store reads it as "no lower bound".
+		workflowRows, stepRows, err := dbConn.GetWorkflowDurations(ctx, since)
+		if err != nil {
+			msg.metricsUnavailable = true
+			return msg
+		}
+
+		byWorkflow := make(map[string]*db.WorkflowDurations, len(workflowRows))
+		for i := range workflowRows {
+			r := workflowRows[i] // its own copy, so the map does not share one loop variable
+			byWorkflow[r.WorkflowID] = &r
+		}
+		byStep := make(map[string]map[string]*db.StepDurations, len(items))
+		for i := range stepRows {
+			r := stepRows[i]
+			if byStep[r.WorkflowID] == nil {
+				byStep[r.WorkflowID] = make(map[string]*db.StepDurations, len(stepRows))
+			}
+			byStep[r.WorkflowID][r.StepID] = &r
+		}
+
+		// Attach by id rather than relying on the query's ordering: the config
+		// list has its own order and the durations come back busiest-first.
+		for i := range items {
+			items[i].Durations = byWorkflow[items[i].ID]
+			steps := byStep[items[i].ID]
+			for j := range items[i].Steps {
+				items[i].Steps[j].Durations = steps[items[i].Steps[j].ID]
+			}
+		}
+		return msg
 	}
 }
 
@@ -2911,6 +3062,10 @@ func (a *App) fetchActiveTab() tea.Cmd {
 
 func (a *App) fetchOverview() tea.Cmd {
 	dbConn := a.dbConn
+	// Read on the event loop: the command runs on a goroutine and must not touch
+	// the model. It travels back in the message so a result for a window the
+	// operator has already changed can be dropped by Update.
+	window := a.model.metricsWindow
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 		defer cancel()
@@ -2935,30 +3090,39 @@ func (a *App) fetchOverview() tea.Cmd {
 			}
 		}
 
+		// Resolved here, against the same clock reading as the query. A zero
+		// start is "all time", which the store understands.
+		since := window.Start(time.Now())
+
 		if dbConn != nil {
 			// Independent of the stats rollup: a waiting approval must still be
-			// reported when the 24h aggregate query fails.
+			// reported when the aggregate query fails.
 			data.PendingApprovals, _ = dbConn.CountPendingApprovals(ctx)
 
-			if stats, err := dbConn.GetDashboardStats(ctx, time.Now().AddDate(0, 0, -1)); err == nil && stats != nil {
+			if stats, err := dbConn.GetDashboardStats(ctx, since); err == nil && stats != nil {
 				data.Status = stats.DispatcherStatus
 				data.ActiveAgents = stats.ActiveAgents
 				data.ActiveRuns = stats.ActiveRuns
 				data.QueuedTasks = stats.QueuedTasks
-				data.CompletedToday = stats.CompletedToday
-				data.FailedToday = stats.FailedToday
-				data.AvgDuration = fmt.Sprintf("%.1fs", float64(stats.AvgDurationMs)/1000)
-				data.SuccessRate = fmt.Sprintf("%.1f%%", stats.SuccessRate*100)
+
+				// Task outcomes, kept for the failure signal and as the sample
+				// size the duration distributions are drawn from.
+				data.TasksDone = stats.TasksCompleted
+				data.TasksFailed = stats.TasksFailed
+
 				data.TodayCostUSD = stats.TodayCostUSD
 				data.TodayTokens = stats.TodayTokens
 				data.TodayInputTokens = stats.TodayInputTokens
 				data.TodayOutputTokens = stats.TodayOutputTokens
-				if stats.CompletedToday > 0 {
-					data.ThroughputRatio = fmt.Sprintf("%.1f", float64(stats.CompletedToday)/24)
-				} else {
-					data.ThroughputRatio = "0.0"
-				}
 			}
+
+			// The windowed figures are distributions, not counts. A failed
+			// query leaves Durations nil: unknown, which the render says rather
+			// than printing zeros as "nothing finished".
+			if d, err := dbConn.GetActivityDurations(ctx, since); err == nil {
+				data.Durations = &d
+			}
+
 			// Fill agent running counts from agent stats
 			if agentRows, err := dbConn.GetAgentStats(ctx); err == nil {
 				runMap := map[string]int{}
@@ -2970,7 +3134,7 @@ func (a *App) fetchOverview() tea.Cmd {
 				}
 			}
 		}
-		return overviewDataMsg{data: data}
+		return overviewDataMsg{data: data, window: window, since: since}
 	}
 }
 
@@ -4048,6 +4212,12 @@ func (a *App) View() string {
 	if a.model.approvalActive {
 		view = a.renderApprovalForm(view)
 	}
+	if a.model.questionActive {
+		view = a.renderQuestionSheet(view)
+	}
+	if a.model.metricsHelpActive {
+		view = a.renderMetricsHelp(view)
+	}
 	return view
 }
 
@@ -4189,10 +4359,18 @@ func fitLine(s string, w int) string {
 	}
 }
 
+// The id column is sized from the data. The floor keeps a list of short ids
+// from looking cramped; the cap keeps one pathological id from pushing the
+// counts past the right border.
+const (
+	overviewAgentIDMin = 16
+	overviewAgentIDMax = 32
+)
+
 func (a *App) renderOverviewTab(height int) string {
 	o := a.model.overviewTab
 	if o == nil {
-		return a.box("OVERVIEW", "no data\n", height)
+		return a.box(a.metricsBoxTitle("OVERVIEW"), "no data\n", height)
 	}
 
 	status := StyleSuccess.Render("●")
@@ -4211,15 +4389,29 @@ func (a *App) renderOverviewTab(height int) string {
 		o.Concurrency,
 		o.ActiveAgents)
 
+	// Long agent ids are common (workspace-role pairs), so a fixed pad lines up
+	// only the ids that happen to match it.
+	idWidth := overviewAgentIDMin
 	for _, ac := range o.AgentBreakdown {
-		label := fmt.Sprintf("  %-16s", ac.ID)
+		if w := lipgloss.Width(ac.ID); w > idWidth {
+			idWidth = w
+		}
+	}
+	if idWidth > overviewAgentIDMax {
+		idWidth = overviewAgentIDMax
+	}
+
+	for _, ac := range o.AgentBreakdown {
 		runStr := fmt.Sprintf("%d/%d", ac.Running, ac.MaxWorkers)
 		if ac.Running >= ac.MaxWorkers {
 			runStr = StyleWarning.Render(runStr)
 		} else if ac.Running > 0 {
 			runStr = StyleSuccess.Render(runStr)
 		}
-		b.WriteString(label + runStr + "\n")
+		// The separator is explicit: an id that exactly fills idWidth would
+		// otherwise run into the count ("qa-mobile-explorer0/1").
+		label := fmt.Sprintf("  %-*s %s", idWidth, truncate(ac.ID, idWidth), runStr)
+		b.WriteString(label + "\n")
 	}
 
 	costStr := "—"
@@ -4238,35 +4430,200 @@ func (a *App) renderOverviewTab(height int) string {
 		approvals = StyleWarning.Render(fmt.Sprintf("%d ⏸ — Shift+A to list, a on the task to answer", o.PendingApprovals))
 	}
 
+	// The windowed figures lead: how long work takes is the question this tab
+	// answers, and counting tasks said nothing about it. Running, Queued and
+	// Approvals follow as live to-dos — present tense, not windowed — and Usage
+	// closes the block.
+	window := a.model.metricsWindow.Label()
+	innerWidth := a.model.width - 2
+	if innerWidth < 22 {
+		innerWidth = 22 // the floor box() applies
+	}
+	b.WriteString("\n")
+	b.WriteString(overviewDurationsBlock(o.Durations, o.TasksDone, o.TasksFailed, window, innerWidth))
+
 	fmt.Fprintf(&b,
-		"\nTasks (24h):\n"+
+		"\nLive:\n"+
 			"  Running:    %d\n"+
 			"  Queued:     %d\n"+
-			"  Approvals:  %s\n"+
-			"  Completed:  %s\n"+
-			"  Failed:     %s\n"+
-			"\n"+
-			"Usage (24h):\n"+
-			"  Cost:     %s\n"+
-			"  Tokens:   %s\n"+
-			"\n"+
-			"Metrics:\n"+
-			"  Throughput:   %s tasks/min\n"+
-			"  Avg Duration: %s\n"+
-			"  Success Rate: %s\n",
+			"  Approvals:  %s\n",
 		o.ActiveRuns,
 		o.QueuedTasks,
 		approvals,
-		StyleSuccess.Render(fmt.Sprintf("%d ✓", o.CompletedToday)),
-		StyleError.Render(fmt.Sprintf("%d ✗", o.FailedToday)),
+	)
+
+	fmt.Fprintf(&b,
+		"\nUsage (%s):\n"+
+			"  Cost:     %s\n"+
+			"  Tokens:   %s\n",
+		window,
 		costStr,
 		tokensStr,
-		valueOr(o.ThroughputRatio, "0.0"),
-		valueOr(o.AvgDuration, "0.0s"),
-		valueOr(o.SuccessRate, "0.0%"),
 	)
 	b.WriteString(a.renderOverviewResources())
-	return a.box("OVERVIEW", b.String(), height)
+	return a.box(a.metricsBoxTitle("OVERVIEW"), b.String(), height)
+}
+
+// overviewDurationsBlock is the Overview's windowed answer: how long workflow
+// runs took, wall and active side by side, and how long a single agent run took
+// underneath. Counts appear only as sample sizes.
+//
+// The two workflow distributions are adjacent and labelled on purpose: the gap
+// between them is the information (wall includes the waiting, active is the
+// time something executed), so one without the other says very little.
+//
+// The block is built widest-first and takes the first layout that fits: with
+// the maxima, then without them, then without the p90s. The wall/active pair
+// and every N are never dropped — a percentile without its sample size is not
+// interpretable, and the pair is the question.
+func overviewDurationsBlock(d *db.ActivityDurations, tasksDone, tasksFailed int, window string, width int) string {
+	const indent = "  "
+	if d == nil {
+		return indent + StyleMuted.Render("durations unavailable — the database could not be read") + "\n"
+	}
+
+	hasInstances := d.Instances.N > 0
+	hasRuns := d.Runs.N > 0
+	if !hasInstances && !hasRuns {
+		// No finished run is not a run of zero seconds. The window scopes the
+		// absence, or it would read as "never" on a seven-day window.
+		return StyleFooterDim.Render(indent+"no finished runs "+window) + "\n"
+	}
+
+	var b strings.Builder
+	if hasInstances {
+		// Tasks and workflow runs are different units and must not be added: a
+		// task can run several workflows, and it is the runs that carry the
+		// durations below. Each figure is labelled with its unit so the line
+		// cannot be read as one partitioned total (640 tasks, 781 runs).
+		tasks := tasksDone + tasksFailed
+		taskWord := "tasks"
+		if tasks == 1 {
+			taskWord = "task"
+		}
+		title := "Finished (" + window + "):  "
+		runs := StyleValueStrong.Render(sampleSize(d.Instances.N, "run", "runs"))
+		split := ""
+		if tasks > 0 {
+			split = StyleMuted.Render(fmt.Sprintf(" · %d %s done · ", tasksDone, taskWord)) +
+				StyleError.Render(strconv.Itoa(tasksFailed)) + StyleMuted.Render(" failed")
+		}
+		// A clipped "105 task…" would read as a figure, so on a narrow terminal
+		// the split is dropped rather than half-drawn; the run count is the
+		// part that must survive.
+		if lipgloss.Width(title+runs+split) <= width {
+			b.WriteString(title + runs + split + "\n")
+		} else {
+			b.WriteString(title + runs + "\n")
+		}
+	} else {
+		b.WriteString(StyleFooterDim.Render(indent+"no finished runs "+window) + "\n")
+	}
+
+	// layout builds the whole duration group for one degradation tier, from
+	// scratch: the widest candidate must not share backing array with a later
+	// one, or appending would overwrite it.
+	layout := func(withMax, withP90 bool) []string {
+		lines := []string{"Durations (" + window + "):"}
+		if hasInstances {
+			lines = append(lines,
+				durationRow("Wall:    ", d.Instances, withMax, withP90),
+				durationRow("Active:  ", d.Active, withMax, withP90))
+		}
+		if hasRuns {
+			agents := durationRow("Agents:  ", d.Runs, false, withP90)
+			// The agent-run distribution has no separate counts line, so its N
+			// rides on the row itself.
+			agents += StyleMuted.Render("  (" + sampleSize(d.Runs.N, "run", "runs") + ")")
+			lines = append(lines, agents)
+		}
+		return lines
+	}
+
+	// The shortest layout is the fallback when even that overflows; box() clips
+	// the row, which is better than dropping the pair or an N.
+	lines := layout(false, false)
+	for _, tier := range [][2]bool{{true, true}, {false, true}} {
+		if candidate := layout(tier[0], tier[1]); blockFits(candidate, width) {
+			lines = candidate
+			break
+		}
+	}
+	for _, line := range lines {
+		b.WriteString(line + "\n")
+	}
+	return b.String()
+}
+
+// durationRow is one labelled percentile group, with the label padded so the
+// three p50s line up: an operator compares those columns directly.
+func durationRow(label string, s db.DurationStats, withMax, withP90 bool) string {
+	out := "  " + StyleMuted.Render(label) +
+		StyleMuted.Render("p50 ") + StyleValueStrong.Render(formatCompactDuration(s.P50))
+	if withP90 {
+		out += StyleMuted.Render(" · p90 ") + StyleValueStrong.Render(formatCompactDuration(s.P90))
+	}
+	if withMax {
+		out += StyleMuted.Render(" · max ") + StyleValueStrong.Render(formatCompactDuration(s.Max))
+	}
+	return out
+}
+
+// blockFits reports whether every line of a layout fits the panel width.
+func blockFits(lines []string, width int) bool {
+	for _, line := range lines {
+		if lipgloss.Width(line) > width {
+			return false
+		}
+	}
+	return true
+}
+
+// sampleSize renders a count with its noun: "1 run", "114 runs".
+func sampleSize(n int, singular, plural string) string {
+	if n == 1 {
+		return "1 " + singular
+	}
+	return strconv.Itoa(n) + " " + plural
+}
+
+// metricsBoxTitle names a metrics tab and the window its figures cover, so no
+// number on screen is printed without saying what stretch of time it is over.
+// The label falls back to the short form — and then to the bare tab name — only
+// when the full phrase would overrun a narrow box's top border; the section
+// headers inside still spell the window out.
+func (a *App) metricsBoxTitle(tab string) string {
+	width := a.model.width
+	if width < 24 {
+		width = 24 // the floor box() applies
+	}
+	full := tab + " · " + a.model.metricsWindow.Label()
+	if lipgloss.Width("┌─ "+full+" ") < width-1 {
+		return full
+	}
+	short := tab + " · " + a.model.metricsWindow.ShortLabel()
+	if lipgloss.Width("┌─ "+short+" ") < width-1 {
+		return short
+	}
+	return tab
+}
+
+// formatMetricDuration renders a millisecond figure the way an operator reads
+// it — seconds, minutes or hours — instead of always in seconds, where a
+// 5-hour task shows as "21600.0s".
+func formatMetricDuration(ms int64) string {
+	if ms <= 0 {
+		return "—"
+	}
+	d := time.Duration(ms) * time.Millisecond
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%.0fs", d.Seconds())
+	case d < time.Hour:
+		return fmt.Sprintf("%.1fm", d.Minutes())
+	default:
+		return fmt.Sprintf("%.1fh", d.Hours())
+	}
 }
 
 // renderOverviewResources renders the live CPU and memory of the hive.
@@ -6825,6 +7182,15 @@ func (a *App) renderFooter() string {
 
 	gap := a.model.width - lipgloss.Width(left) - lipgloss.Width(right) - 1
 	if gap < 1 {
+		// The right side carries what the operator has to act on — a pending
+		// question, the approval count, how fresh the data is — while the left
+		// only says what the keys do. On a cramped line the hints give way, not
+		// the alert: clip them at the boundary and keep the status whole.
+		avail := a.model.width - lipgloss.Width(right) - 2
+		if avail < 0 {
+			avail = 0
+		}
+		left = ansi.Truncate(left, avail, "…")
 		gap = 1
 	}
 	line := " " + left + strings.Repeat(" ", gap) + right
@@ -6867,9 +7233,9 @@ func (a *App) footerKeys() []fkey {
 		return []fkey{{"↑/↓", "select"}, {"enter", "workflow"}, {"/", "filter"}, {"T", "tickets-only"}, {"A", "approvals"}, {"d", "details"}, {"o", "open"}, {"p", "open PR"}, {"t", "transcript"}, {"R", "restart"}, {"W", "run wf"}, {"C", "clear"}, {"D", "delete"}, {"tab", "switch"}, {"q", "quit"}}
 	case "Workflows":
 		if wt := a.model.workflowsTab; wt != nil && wt.Focus == WorkflowsViewSteps {
-			return []fkey{{"↑/↓", "step"}, {"esc/←", "back"}, {"tab", "next tab"}, {"q", "quit"}}
+			return []fkey{{"↑/↓", "step"}, {"esc/←", "back"}, {"w", "window"}, {"H", "help"}, {"tab", "next tab"}, {"q", "quit"}}
 		}
-		return []fkey{{"↑/↓", "workflow"}, {"enter/→", "steps"}, {"W", "run now"}, {"tab", "next tab"}, {"q", "quit"}}
+		return []fkey{{"↑/↓", "workflow"}, {"enter/→", "steps"}, {"W", "run now"}, {"w", "window"}, {"H", "help"}, {"tab", "next tab"}, {"q", "quit"}}
 	case "Running":
 		return []fkey{{"↑/↓", "select"}, {"enter", "workflow"}, {"o", "open"}, {"tab", "switch"}, {"r", "refresh"}, {"q", "quit"}}
 	case "Agents":
@@ -6902,8 +7268,10 @@ func (a *App) footerKeys() []fkey {
 			wrap = "wrap on"
 		}
 		return []fkey{{"w", wrap}, {"←/→", "scroll"}, {"↑/↓", "lines"}, {"pgup/dn", "page"}, {"home/end", "ends"}, {"tab", "switch"}, {"q", "quit"}}
-	default: // Overview
-		return []fkey{{"tab", "next"}, {"⇧tab", "prev"}, {"A", "approvals"}, {"W", "run wf"}, {"r", "refresh"}, {"q", "quit"}}
+	case "Overview":
+		return []fkey{{"tab", "next"}, {"⇧tab", "prev"}, {"A", "approvals"}, {"W", "run wf"}, {"w", "window"}, {"H", "help"}, {"r", "refresh"}, {"q", "quit"}}
+	default: // Usage shares the Overview's navigation hints, but not its help key
+		return []fkey{{"tab", "next"}, {"⇧tab", "prev"}, {"A", "approvals"}, {"W", "run wf"}, {"w", "window"}, {"r", "refresh"}, {"q", "quit"}}
 	}
 }
 
@@ -6952,7 +7320,21 @@ func (a *App) footerStatus(updated string) string {
 			}
 		}
 	}
-	return pos + "updated " + updated
+	return a.questionBadge() + pos + "updated " + updated
+}
+
+// questionBadge is the wait-free half of auto-open: when something else owns the
+// screen, pending questions turn into a footer to-do rather than a focus steal.
+func (a *App) questionBadge() string {
+	n := len(a.model.pendingQuestions)
+	if n == 0 || a.model.questionActive {
+		return ""
+	}
+	label := "question"
+	if n != 1 {
+		label = "questions"
+	}
+	return StyleWarning.Render(fmt.Sprintf("? %d %s   ", n, label))
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -7380,16 +7762,29 @@ func (a *App) renderWorkflowMonitor(t *TasksTab, height int) string {
 func (a *App) renderWorkflowsTab(height int) string {
 	wt := a.model.workflowsTab
 	if wt == nil || len(wt.Workflows) == 0 {
-		return a.box("WORKFLOWS", StyleMuted.Render("No workflows defined in config.")+"\n", height)
+		return a.box(a.metricsBoxTitle("WORKFLOWS"), StyleMuted.Render("No workflows defined in config.")+"\n", height)
 	}
+
+	// Every figure in this tab belongs to this window; the summary and the
+	// per-row hints below keep saying so even when the box title is shortened.
+	window := a.model.metricsWindow
 
 	totalW := a.model.width - 2
 	leftW := 28
 	rightW := totalW - leftW - 1
+	if rightW < 1 {
+		// A terminal narrower than the two panels leaves no room at all; the
+		// divider below still draws, and box() clips the row to the terminal.
+		rightW = 1
+	}
 
-	// ── left panel: workflow list ───────────────────────────────────────────
+	// ── left panel: workflow list, one duration hint line per row ──────────
 	var left strings.Builder
 	left.WriteString(StyleTableHeader.Render(fitLine("WORKFLOW", leftW)) + "\n")
+	if wt.MetricsUnavailable {
+		// Said once, above the list: repeating it per row would bury the ids.
+		left.WriteString(StyleWarning.Render(fitLine("  metrics unavailable", leftW)) + "\n")
+	}
 	for i, wf := range wt.Workflows {
 		selected := i == wt.SelectedIdx
 		label := truncate(wf.ID, leftW-4)
@@ -7399,6 +7794,20 @@ func (a *App) renderWorkflowsTab(height int) string {
 			left.WriteString(StyleAccent.Render(fitLine(" ● "+label, leftW)) + "\n")
 		} else {
 			left.WriteString(fitLine("   "+label, leftW) + "\n")
+		}
+
+		// The hint gets its own line rather than sharing the id's: 28 columns
+		// cannot hold both a readable workflow id and a duration pair.
+		if wt.MetricsUnavailable {
+			continue
+		}
+		if hint := workflowDurationHint(wf.Durations, leftW-5); hint != "" {
+			left.WriteString(fitLine("     "+StyleMuted.Render(hint), leftW) + "\n")
+		} else {
+			// No row is not a row of zeros: nothing finished in the window. The
+			// window is part of the sentence so the absence is scoped — "no
+			// runs" alone would read as all time.
+			left.WriteString(fitLine("     "+StyleFooterDim.Render("no runs "+window.Label()), leftW) + "\n")
 		}
 	}
 
@@ -7412,8 +7821,9 @@ func (a *App) renderWorkflowsTab(height int) string {
 		wf := wt.Workflows[wt.SelectedIdx]
 		desc := valueOr(wf.Description, "(no description)")
 
-		// Header: 2 lines (title + divider).
+		// Header: title, the window's distribution, divider.
 		right.WriteString(StyleValueStrong.Render(wf.ID) + "  " + StyleMuted.Render(desc) + "\n")
+		right.WriteString(workflowDurationsSummary(wf.Durations, wt.MetricsUnavailable, window, rightW) + "\n")
 		right.WriteString(StyleMuted.Render(strings.Repeat("─", rightW)) + "\n")
 
 		if len(wf.Steps) == 0 {
@@ -7442,6 +7852,12 @@ func (a *App) renderWorkflowsTab(height int) string {
 						StyleFocusedArrow.Render("▶")+" "+StyleSelectedRow.Render(fitLine(ansi.Strip(headline), rightW-2)))
 				} else {
 					bl = append(bl, fitLine("  "+headline, rightW))
+				}
+
+				// The step's duration, only for a step that ran: a step nobody
+				// reached in the window says nothing rather than "0 ran".
+				if step.Durations != nil && step.Durations.Runs > 0 {
+					bl = append(bl, "    "+StyleMuted.Render(stepDurationSummary(step.Durations)))
 				}
 
 				// Sub-lines: always rendered, height stable regardless of selection.
@@ -7475,8 +7891,9 @@ func (a *App) renderWorkflowsTab(height int) string {
 			}
 
 			// Auto-scroll: keep the selected step visible in the body window.
-			// bodyRows = total visible lines minus the 2-line header.
-			bodyRows := height - 4 - 2
+			// bodyRows = total visible lines minus the 3-line header (title,
+			// today's summary, divider).
+			bodyRows := height - 4 - 3
 			if bodyRows < 1 {
 				bodyRows = 1
 			}
@@ -7537,7 +7954,99 @@ func (a *App) renderWorkflowsTab(height int) string {
 		}
 		body.WriteString(fitLine(l, leftW) + sep + fitLine(r, rightW) + "\n")
 	}
-	return a.box("WORKFLOWS", body.String(), height)
+	return a.box(a.metricsBoxTitle("WORKFLOWS"), body.String(), height)
+}
+
+// formatCompactDuration is formatMetricDuration with the trailing ".0" dropped:
+// the Workflows summary and hints put three or four figures on one line, where
+// "54.0m" costs a column and reads no more precisely than "54m".
+func formatCompactDuration(d time.Duration) string {
+	s := formatMetricDuration(d.Milliseconds())
+	// Only the "%.1f" forms end in a decimal and a one-character unit, and the
+	// suffix is ASCII, so slicing the bytes at the tail is safe.
+	if n := len(s); n >= 3 && s[n-3:n-1] == ".0" {
+		return s[:n-3] + s[n-1:]
+	}
+	return s
+}
+
+// workflowDurationHint is the left panel's compact second line: the run count
+// and the two p50s, "114 · 54m/4.4h" — active over wall, in that order, the
+// same order the right panel spells out. It is meant to be compared between
+// rows, not read as a full figure; the distribution lives on the right.
+//
+// When even that will not fit, the run count alone is the fallback: it still
+// says the workflow finished something in the window, and a clipped
+// "114 · 54m/4." would read as a different number.
+func workflowDurationHint(d *db.WorkflowDurations, width int) string {
+	if d == nil || d.Runs == 0 {
+		return ""
+	}
+	hint := fmt.Sprintf("%d · %s/%s", d.Runs,
+		formatCompactDuration(d.Active.P50), formatCompactDuration(d.Wall.P50))
+	if lipgloss.Width(hint) <= width {
+		return hint
+	}
+	return strconv.Itoa(d.Runs)
+}
+
+// stepDurationSummary is the one muted line under a step that ran in the
+// window: its own interval as a distribution, not a mean. A step is the unit
+// of execution, so there is no active/wall split to draw for it.
+func stepDurationSummary(d *db.StepDurations) string {
+	return fmt.Sprintf("ran %d · p50 %s · p90 %s", d.Runs,
+		formatMetricDuration(d.Duration.P50.Milliseconds()),
+		formatMetricDuration(d.Duration.P90.Milliseconds()))
+}
+
+// workflowDurationsSummary puts the run count first and then the two
+// distributions side by side — active over wall — because their gap is the
+// answer: a workflow that sat on CI for hours has a wall p50 far above its
+// active p50, and one number alone would hide that.
+//
+// The line is built widest-first and takes the first layout that fits the
+// panel: with the maxima, then without them, then without the p90s. Percentiles
+// are shown rather than a mean because these distributions are heavy-tailed —
+// a mean describes no run in particular. The run count and the active/wall
+// split are never dropped; they are the comparison the tab exists for, so on a
+// terminal too narrow for even the shortest layout the line is clipped rather
+// than reduced to a single figure.
+func workflowDurationsSummary(d *db.WorkflowDurations, unavailable bool, window MetricsWindow, width int) string {
+	const indent = "  "
+	if unavailable {
+		return indent + StyleMuted.Render("metrics unavailable — the database could not be read")
+	}
+	if d == nil || d.Runs == 0 {
+		// No finished run is not a run of zero seconds; the window scopes the
+		// absence, or it would read as "never" on a seven-day window.
+		return indent + StyleFooterDim.Render("no runs "+window.Label())
+	}
+
+	runs := "runs"
+	if d.Runs == 1 {
+		runs = "run"
+	}
+	half := func(sep, name string, s db.DurationStats, withMax, withP90 bool) string {
+		out := StyleMuted.Render(sep+name+" p50 ") + StyleValueStrong.Render(formatCompactDuration(s.P50))
+		if withP90 {
+			out += StyleMuted.Render(" · p90 ") + StyleValueStrong.Render(formatCompactDuration(s.P90))
+		}
+		if withMax {
+			out += StyleMuted.Render(" · max ") + StyleValueStrong.Render(formatCompactDuration(s.Max))
+		}
+		return out
+	}
+	line := func(withMax, withP90 bool) string {
+		return indent + StyleValueStrong.Render(strconv.Itoa(d.Runs)) + StyleMuted.Render(" "+runs) +
+			half(" · ", "active", d.Active, withMax, withP90) +
+			half(" — ", "wall", d.Wall, withMax, withP90)
+	}
+	for _, layout := range [][2]bool{{true, true}, {false, true}, {false, false}} {
+		if s := line(layout[0], layout[1]); lipgloss.Width(s) <= width {
+			return s
+		}
+	}
+	return line(false, false)
 }
 
 func styleStepType(t string) string {
