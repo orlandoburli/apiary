@@ -143,10 +143,13 @@ func (c *Config) validateWorkflow(
 	// Graph: depends_on references + cycle detection + back-edge ancestry.
 	errs = append(errs, validateStepGraph(ctx, wf, stepIDs)...)
 
-	// resume: auto requires every step to be idempotent.
+	// resume: auto requires every step to be idempotent. A script step counts
+	// too: a re-runnable shell command is exactly what `idempotent` exists for,
+	// and an auto-resume that re-ran a non-idempotent script would double its
+	// side effects silently.
 	if wf.Resume == ResumeAuto {
 		for _, s := range wf.Steps {
-			if s.StepType() == StepTypeAgent && !s.Idempotent {
+			if (s.StepType() == StepTypeAgent || s.StepType() == StepTypeScript) && !s.Idempotent {
 				errs = append(errs, fmt.Errorf("%s: resume: auto requires all steps idempotent, but step %q is not", ctx, s.ID))
 			}
 		}
@@ -278,6 +281,8 @@ func (c *Config) validateStep(
 		errs = append(errs, c.validateWaitForStep(sctx, s)...)
 	case StepTypeParallel:
 		errs = append(errs, c.validateParallelStep(sctx, s, wf, agentIDs, wfByID)...)
+	case StepTypeScript:
+		errs = append(errs, c.validateScriptStep(sctx, s, stepIDs)...)
 	default:
 		errs = append(errs, fmt.Errorf("%s: unknown step type %q", sctx, s.Type))
 	}
@@ -292,8 +297,11 @@ func (c *Config) validateStep(
 	errs = append(errs, lintStepPromptRoots(sctx, s, wf, wfByID)...)
 
 	// pull_request_from reads the step's structured output, which only an agent
-	// step produces.
-	if s.PullRequestFrom != "" && s.StepType() != StepTypeAgent {
+	// or a script step produces: a script that opens a PR with `gh pr create`
+	// and prints the URL, followed by a wait_for {kind: ci}, is a deterministic
+	// pipeline that needs the link just as much as an agent does — linkPullRequest
+	// is type-agnostic.
+	if s.PullRequestFrom != "" && s.StepType() != StepTypeAgent && s.StepType() != StepTypeScript {
 		errs = append(errs, fmt.Errorf("%s: pull_request_from is only valid on an agent step", sctx))
 	}
 
@@ -408,6 +416,95 @@ func (c *Config) validateAgentStep(sctx string, s StepConfig, agentIDs, stepIDs 
 	}
 
 	// on_fail.goto must reference an existing step and set max_retries >= 1.
+	if s.OnFail != nil && s.OnFail.Goto != "" {
+		if !stepIDs[s.OnFail.Goto] {
+			errs = append(errs, fmt.Errorf("%s: on_fail.goto references unknown step %q", sctx, s.OnFail.Goto))
+		}
+		if s.OnFail.MaxRetries < 1 {
+			errs = append(errs, fmt.Errorf("%s: on_fail.max_retries must be >= 1 when goto is set", sctx))
+		}
+	}
+
+	return errs
+}
+
+// validateScriptStep validates a type: script step. A script step is an agent
+// step minus the model: the same output contract (output_schema,
+// on_missing_output, memory.write, pull_request_from) and the same routing
+// edges, with a command in place of a prompt.
+func (c *Config) validateScriptStep(sctx string, s StepConfig, stepIDs map[string]bool) []error {
+	var errs []error
+
+	if s.Run == "" {
+		errs = append(errs, fmt.Errorf("%s: script step requires a run field", sctx))
+	}
+	if s.Agent != "" {
+		errs = append(errs, fmt.Errorf("%s: script step must not have an agent field", sctx))
+	}
+	// A prompt is rendered and handed to a model; a script step never calls one,
+	// so a prompt here is a config mistake that would silently never apply.
+	if s.Prompt != "" || s.SummaryPrompt != "" {
+		errs = append(errs, fmt.Errorf("%s: script step must not have a prompt or summary_prompt (a script step runs a command; it has no prompt to render)", sctx))
+	}
+
+	if s.OutputSchema != nil {
+		errs = append(errs, validateOutputSchema(sctx, s.OutputSchema)...)
+	}
+
+	switch s.OnMissingOutput {
+	case "", OnMissingOutputWarn, OnMissingOutputFail, OnMissingOutputIgnore:
+	default:
+		errs = append(errs, fmt.Errorf("%s: invalid on_missing_output %q (want warn|fail|ignore)", sctx, s.OnMissingOutput))
+	}
+
+	// pull_request_from must name a field the step actually emits, otherwise the
+	// PR link silently never appears.
+	if s.PullRequestFrom != "" && s.OutputSchema != nil {
+		if _, declared := s.OutputSchema.Properties[s.PullRequestFrom]; !declared {
+			errs = append(errs, fmt.Errorf("%s: pull_request_from references %q, which the step's output schema does not declare", sctx, s.PullRequestFrom))
+		}
+	}
+
+	// memory.write requires output_schema with matching top-level fields.
+	if w := s.MemoryWriteFields(); len(w) > 0 {
+		if s.OutputSchema == nil {
+			errs = append(errs, fmt.Errorf("%s: memory.write requires output_schema", sctx))
+		} else {
+			for _, field := range w {
+				if _, ok := s.OutputSchema.Properties[field]; !ok {
+					errs = append(errs, fmt.Errorf("%s: memory.write field %q not present in output_schema properties", sctx, field))
+				}
+			}
+		}
+	}
+
+	// An approval or workflow step only rejects an unparseable timeout, because
+	// unset means "no deadline" and that is a legitimate choice for a gate or a
+	// child workflow. A shell command must not get that: ParsedTimeout returns 0
+	// for unset and for garbage alike, and a script with no bound can hang a
+	// worker forever. So a script step requires a positive duration.
+	if d, err := time.ParseDuration(s.Timeout); err != nil || d <= 0 {
+		errs = append(errs, fmt.Errorf("%s: script step requires a positive timeout, got %q", sctx, s.Timeout))
+	}
+
+	// An env key becomes an environment variable name, and a name cannot be
+	// empty, contain "=" (it would terminate the name where the value begins) or
+	// carry whitespace.
+	for key := range s.Env {
+		if key == "" || strings.ContainsAny(key, "= \t\n\r\v\f") {
+			errs = append(errs, fmt.Errorf("%s: invalid env key %q (must be non-empty and contain no \"=\" or whitespace)", sctx, key))
+		}
+	}
+
+	// on_pass.next / on_fail.goto reference checks, deliberately duplicated from
+	// validateAgentStep rather than hoisted into validateStep: hoisting would make
+	// previously-accepted configs start failing — a split step whose on_fail.goto
+	// names a typo'd id is legal today, and this change must stay additive.
+	// Hoisting them is a follow-up.
+	if s.OnPass != nil && s.OnPass.Next != "" && !stepIDs[s.OnPass.Next] {
+		errs = append(errs, fmt.Errorf("%s: on_pass.next references unknown step %q", sctx, s.OnPass.Next))
+	}
+
 	if s.OnFail != nil && s.OnFail.Goto != "" {
 		if !stepIDs[s.OnFail.Goto] {
 			errs = append(errs, fmt.Errorf("%s: on_fail.goto references unknown step %q", sctx, s.OnFail.Goto))

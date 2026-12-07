@@ -66,6 +66,10 @@ func (d *Dispatcher) workflowEngine() *workflow.Engine {
 			}
 			return lister.ListBlockers(ctx, sourceItemID, linkType)
 		}))
+		// Script steps run a shell command instead of an agent. The engine never
+		// spawns anything itself, so the process lives here with the rest of the
+		// exec-adjacent concerns.
+		opts = append(opts, workflow.WithScriptRunner(&wfScriptRunner{d: d}))
 		var store workflow.Store = d.db
 		if d.db != nil {
 			store = pluginExportStore{Client: d.db, dispatcher: d}

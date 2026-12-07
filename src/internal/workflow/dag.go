@@ -301,6 +301,12 @@ func (e *Engine) driveDAG(ctx context.Context, r *dagRun) dagOutcome {
 					res = e.executeSubWorkflowStep(ctx, r.instID, step, r.task, r.bindings, memSnap, contribSnap, r.depth, r.wf.ID)
 				case config.StepTypeWaitFor:
 					res, _ = e.RunWaitStep(ctx, r.instID, step, r.waitTarget(), waitDeadline)
+				case config.StepTypeScript:
+					// Explicit, not the default arm: a script step reaching the agent
+					// path would run as an agent with an empty agent id and fail in
+					// milliseconds with no diagnostic (the same trap that made
+					// wait_for children explicit in a parallel group).
+					res = e.runScriptStep(ctx, r.instID, step, r.task, r.bindings, scopeOf(r.wf))
 				default: // StepTypeAgent
 					res = e.runStep(ctx, r.instID, step, r.cell, r.task, r.bindings, memSnap, scopeOf(r.wf))
 				}
@@ -432,6 +438,12 @@ func (e *Engine) driveDAG(ctx context.Context, r *dagRun) dagOutcome {
 		ss := StepState{State: passFail(res.Success), Output: res.Output}
 		if step.StepType() == config.StepTypeForeach {
 			ss.ExitCode = wr.foreachExitCode
+		}
+		if step.StepType() == config.StepTypeScript {
+			// The command's exit status is the step's exit_code, so a later
+			// condition can read steps.<id>.exit_code. Every other step type
+			// leaves it 0 (see StepResult.ExitCode).
+			ss.ExitCode = res.ExitCode
 		}
 		r.stepStates[step.ID] = ss
 

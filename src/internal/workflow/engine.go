@@ -287,6 +287,10 @@ type StepResult struct {
 	Output           string
 	StructuredOutput map[string]any
 	Summary          string
+	// ExitCode is the process exit status of a script step (-1 when the command
+	// was killed by a signal rather than exiting). Only script steps set it; for
+	// every other step type it stays 0, which is what steps.<id>.exit_code reads.
+	ExitCode int
 	// Pending is set only by wait_for steps to signal "no terminal result yet —
 	// park the instance and re-check on a later poll cycle" (as opposed to a
 	// pass or a fail). The scheduler suspends the run at the wait_for step instead
@@ -341,6 +345,55 @@ type StepResult struct {
 // The engine owns persistence, memory, and hooks; the executor owns execution.
 type StepExecutor interface {
 	ExecuteStep(ctx context.Context, req StepRequest) StepResult
+}
+
+// ScriptRunner executes a deterministic script step.
+//
+// Nil is a legitimate configuration: a workflow with a script step can be
+// loaded and validated without a runner wired (the config layer never spawns
+// anything). A nil runner makes the step fail closed — it must never fall
+// through to the agent arm, because a script step silently running as an agent
+// with an empty agent id is the worst possible failure mode.
+type ScriptRunner interface {
+	RunScript(ctx context.Context, req ScriptRequest) ScriptResult
+}
+
+// ScriptRequest is one script step handed to a ScriptRunner. Run is the
+// authored `run:` command, verbatim: it is never templated, so nothing derived
+// from a ticket can become live shell text. Values reach the script through the
+// env overlay, whose values were rendered on the scheduler goroutine before
+// dispatch.
+type ScriptRequest struct {
+	InstanceID string
+	TaskID     string
+	StepID     string
+	// Run is the shell command, executed as `sh -c <run>`.
+	Run string
+	// WorkflowEnv and StepEnv are the explicit env scopes. The runner layers them
+	// workflow → step and stamps the run identity over the top, so `env:` can
+	// never forge the step's own identity.
+	WorkflowEnv map[string]string
+	StepEnv     map[string]string
+	// WorkflowWorkingDir and StepWorkingDir feed the script working-directory
+	// chain (step → workflow → config dir), which deliberately has no agent or
+	// runner rung.
+	WorkflowWorkingDir string
+	StepWorkingDir     string
+	// Timeout bounds the command. Validation guarantees it parses and is > 0, so
+	// a script step can never hang a worker forever.
+	Timeout time.Duration
+	// Inputs is the task's structured input, exported as APIARY_INPUT_<KEY>.
+	Inputs map[string]string
+}
+
+// ScriptResult is what a script step's command produced. Stdout/Stderr are
+// already capped by the runner; Err names the cause (exit status, or the bound
+// that killed the process) while it is still known.
+type ScriptResult struct {
+	Stdout   string
+	Stderr   string
+	ExitCode int
+	Err      error
 }
 
 // MemoryStore is the persistent agent memory the engine writes APIARY_MEMORIZE
@@ -452,6 +505,7 @@ type Engine struct {
 	cfgProvider       func() *config.Config
 	store             Store
 	exec              StepExecutor
+	scriptRunner      ScriptRunner
 	side              SideEffects
 	mem               MemoryBuilder
 	memStore          MemoryStore
@@ -505,6 +559,13 @@ func WithTaskTracker(t TaskTracker) Option { return func(e *Engine) { e.tracker 
 // WithCIStatusChecker sets the CI status checker used by wait_for steps.
 func WithCIStatusChecker(checker CIStatusChecker) Option {
 	return func(e *Engine) { e.ciChecker = checker }
+}
+
+// WithScriptRunner sets the runner that executes `type: script` steps. Leaving
+// it unset is legitimate — the config layer never spawns anything — and makes a
+// script step fail closed rather than fall through to the agent arm.
+func WithScriptRunner(runner ScriptRunner) Option {
+	return func(e *Engine) { e.scriptRunner = runner }
 }
 
 // WithDependencyChecker sets the blocker lister used by wait_for steps with
