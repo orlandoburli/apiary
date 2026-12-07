@@ -29,6 +29,9 @@ apiary.yaml.local
 # worktrees — single canonical location for all git worktrees
 /.worktrees/
 
+# runtime output — session/agent logs written beside the project, not source
+/production/
+
 # editor
 .DS_Store
 .idea/

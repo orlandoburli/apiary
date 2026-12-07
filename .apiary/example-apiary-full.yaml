@@ -481,9 +481,10 @@ workflows:
       #   # step > workflow > this file's directory (the agent and runner rungs of
       #   # the agent chain do not apply — a script has no agent).
       #   working_dir: ..
-      #   # REQUIRED and must be positive: the command is killed with its whole
-      #   # process group when it elapses, so a pipeline's children do not
-      #   # survive it. `apiary validate` rejects a script step without one.
+      #   # OPTIONAL, and it must be positive when declared. A step that declares
+      #   # none runs under `settings.script_timeout` (default 5m), so the bound
+      #   # is always there: the command is killed with its whole process group
+      #   # when it elapses, so a pipeline's children do not survive it.
       #   timeout: 15m
       #   # The only templated channel: env VALUES are rendered (${{ … }}), an
       #   # unresolved placeholder stays visible. Keys must be non-empty and
@@ -636,6 +637,12 @@ settings:
   # Stop re-dispatching a (task, workflow) after this many consecutive failed
   # instances (rate-limited runs fail over and don't count). <=0 disables.
   max_attempts: 3
+  # Default bound on one `type: script` step's command, used when the step
+  # declares no `timeout` of its own (a step's own timeout wins). Separate from
+  # `task_timeout`: an agent step legitimately runs for an hour, while a script
+  # step is a command with a known duration — one still running after five
+  # minutes is usually hung rather than slow.
+  script_timeout: 5m
   # Log rotation: rotate apiary.log past this size (MB), keep this many
   # rotated backups, and prune backups + per-task logs + SQLite log rows
   # older than this many days. Negative values disable each behaviour.

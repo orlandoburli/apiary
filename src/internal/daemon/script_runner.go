@@ -40,9 +40,10 @@ func (x *wfScriptRunner) RunScript(ctx context.Context, req workflow.ScriptReque
 	if strings.TrimSpace(req.Run) == "" {
 		return workflow.ScriptResult{ExitCode: -1, Err: fmt.Errorf("script step %q has no run command", req.StepID)}
 	}
-	// Validation requires a positive timeout, so a step reaching here without one
-	// bypassed it. Running it unbounded could hang a worker forever, so fail
-	// closed rather than guess a bound.
+	// The engine resolves the bound before dispatch — the step's own timeout, or
+	// the fleet default — so a step reaching here without one bypassed both.
+	// Running it unbounded could hang a worker forever, so fail closed rather
+	// than guess a bound.
 	if req.Timeout <= 0 {
 		return workflow.ScriptResult{ExitCode: -1, Err: fmt.Errorf("script step %q has no positive timeout (got %s)", req.StepID, req.Timeout)}
 	}

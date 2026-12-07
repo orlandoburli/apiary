@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/orlandoburli/apiary/internal/config"
@@ -92,7 +93,7 @@ func (e *Engine) runScriptStep(
 		StepEnv:            step.Env,
 		WorkflowWorkingDir: scope.WorkingDir,
 		StepWorkingDir:     step.WorkingDir,
-		Timeout:            step.ParsedTimeout(),
+		Timeout:            e.scriptTimeout(step),
 		Inputs:             inputValues(task.Input),
 	})
 
@@ -130,6 +131,23 @@ func (e *Engine) runScriptStep(
 	e.linkPullRequest(ctx, task, bindings, step, res)
 
 	return finish(res)
+}
+
+// scriptTimeout is the bound a script step runs under: its own timeout when it
+// declares one, and the fleet default (settings.script_timeout) when it does
+// not. A script step always has a bound — an unbounded shell command can hang
+// a worker forever — so the default is what makes "timeout" optional to write
+// rather than optional to have.
+func (e *Engine) scriptTimeout(step config.StepConfig) time.Duration {
+	if d := step.ParsedTimeout(); d > 0 {
+		return d
+	}
+	if e.cfgProvider != nil {
+		if cfg := e.cfgProvider(); cfg != nil {
+			return cfg.Settings.ScriptTimeoutDuration()
+		}
+	}
+	return config.DefaultScriptTimeout
 }
 
 // scriptStepOutput is the command's stdout with trailing whitespace trimmed,

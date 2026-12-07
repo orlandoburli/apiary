@@ -436,6 +436,17 @@ type Settings struct {
 	// and silently killing those on upgrade would be worse than the problem it
 	// solves. Enable it for the streaming CLI runners.
 	StallTimeout string `yaml:"stall_timeout,omitempty"`
+	// ScriptTimeout bounds one `type: script` step's command. Default 5m.
+	//
+	// It is separate from TaskTimeout because the two bound different things:
+	// an agent step legitimately runs for an hour, while a script step is a
+	// command with an expected duration, and a command that has not finished
+	// in five minutes is usually hung rather than slow. A fleet that runs
+	// longer builds raises this once here rather than editing every step.
+	//
+	// A step's own `timeout` wins over this default; an unparseable value
+	// falls back to the default rather than disabling the bound.
+	ScriptTimeout string `yaml:"script_timeout,omitempty"`
 	// MaxAttempts caps how many consecutive FAILED workflow instances a single
 	// (task, workflow) pair may accumulate before the dispatcher stops
 	// re-dispatching it and applies the workflow's on_fail hook. Rate-limited
@@ -754,6 +765,27 @@ func (s *Settings) StallTimeoutDuration() time.Duration {
 	d, err := time.ParseDuration(s.StallTimeout)
 	if err != nil || d <= 0 {
 		return 0
+	}
+	return d
+}
+
+// DefaultScriptTimeout is the bound applied to a `type: script` step that
+// declares no timeout of its own. Five minutes: a build or a test run has a
+// known shape, and a command still running after five minutes is hung rather
+// than slow. It is the default, not a ceiling — a step that needs longer says
+// so, and a fleet that always needs longer raises settings.script_timeout.
+const DefaultScriptTimeout = 5 * time.Minute
+
+// ScriptTimeoutDuration returns the fleet-wide default bound for a script
+// step. An unparseable value falls back to the default rather than disabling
+// the bound: a shell command with no bound can hang a worker forever.
+func (s *Settings) ScriptTimeoutDuration() time.Duration {
+	if s.ScriptTimeout == "" {
+		return DefaultScriptTimeout
+	}
+	d, err := time.ParseDuration(s.ScriptTimeout)
+	if err != nil || d <= 0 {
+		return DefaultScriptTimeout
 	}
 	return d
 }
@@ -1134,6 +1166,9 @@ func expandEnvBraced(s string) string {
 // snippets into silent nonsense (#526). Here:
 //
 //   - `prompt` and `summary_prompt` values are left byte-for-byte untouched;
+//   - `run` values are left byte-for-byte untouched too, for the same reason —
+//     they are shell text, and expansion would resolve them against the
+//     daemon's environment rather than the script's;
 //   - `env` map values expand only the braced `${VAR}` form (the documented
 //     forwarding syntax), leaving bare `$VAR`, `$3` and `$$` alone;
 //   - every other scalar keeps the previous full `$VAR` / `${VAR}` expansion,
@@ -1168,6 +1203,17 @@ func expandConfigNode(n *yaml.Node) {
 			switch key.Value {
 			case "prompt", "summary_prompt":
 				continue // agent-visible text: never expand env references
+			case "run":
+				// A script step's command is shell text, so it is left
+				// byte-for-byte intact: expansion would resolve a `$VAR`
+				// against the DAEMON's environment at load time, so
+				// `run: echo "$BRANCH"` would print the daemon's BRANCH (or
+				// nothing) rather than the step's own env value — and a `$3`
+				// or `$$` in the command would be blanked into nonsense. A
+				// script reads its variables with printenv, which is the shell
+				// doing the substitution at the right moment, in the script's
+				// own environment.
+				continue
 			case "env":
 				if val.Kind == yaml.MappingNode {
 					expandScalarValues(val, expandEnvBraced)

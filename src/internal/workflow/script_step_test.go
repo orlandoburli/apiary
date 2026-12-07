@@ -379,3 +379,48 @@ func TestScriptStep_EnvValuesRendered(t *testing.T) {
 		t.Errorf("authored step env was mutated: %q", step.Env["BRANCH"])
 	}
 }
+
+// A script step's bound is its own timeout when it declares one, and the
+// fleet default when it does not — so the bound is always there, even though
+// writing one is optional.
+func TestScriptStep_TimeoutResolution(t *testing.T) {
+	cases := []struct {
+		name    string
+		timeout string
+		want    time.Duration
+	}{
+		{"step timeout wins", "30s", 30 * time.Second},
+		{"unset falls back to the fleet default", "", config.DefaultScriptTimeout},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore()
+			runner := &fakeScriptRunner{fallback: ScriptResult{ExitCode: 0}}
+			cfg := baseCfg()
+			cfg.Settings.ScriptTimeout = "12m"
+			eng := testEngineWithScriptRunner(cfg, store, &fakeExecutor{}, &fakeSide{}, runner)
+
+			step := newScriptStep("build", "make build")
+			step.Timeout = tc.timeout
+			wf := config.WorkflowConfig{ID: "w", Steps: []config.StepConfig{step}}
+
+			if _, _, err := eng.RunInstance(context.Background(), wf, model.InternalTask{ID: "C1"}); err != nil {
+				t.Fatalf("RunInstance: %v", err)
+			}
+
+			reqs := runner.requests()
+			if len(reqs) != 1 {
+				t.Fatalf("expected 1 script request, got %d", len(reqs))
+			}
+			got := reqs[0].Timeout
+			want := tc.want
+			if tc.timeout == "" {
+				want = 12 * time.Minute // the fleet's settings.script_timeout
+			}
+			if got != want {
+				t.Errorf("timeout = %v, want %v", got, want)
+			}
+		})
+	}
+}

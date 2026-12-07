@@ -302,7 +302,15 @@ func (c *Config) validateStep(
 	// pipeline that needs the link just as much as an agent does — linkPullRequest
 	// is type-agnostic.
 	if s.PullRequestFrom != "" && s.StepType() != StepTypeAgent && s.StepType() != StepTypeScript {
-		errs = append(errs, fmt.Errorf("%s: pull_request_from is only valid on an agent step", sctx))
+		errs = append(errs, fmt.Errorf("%s: pull_request_from is only valid on an agent or script step", sctx))
+	}
+
+	// A run field on a step that never runs a command is a config mistake that
+	// would silently never apply: the step does whatever its own type does and
+	// the command is ignored, which reads as "the script ran and did nothing".
+	// It is the same class of mistake as a prompt on a script step.
+	if s.Run != "" && s.StepType() != StepTypeScript {
+		errs = append(errs, fmt.Errorf("%s: run is only valid on a script step (this step is a %s step)", sctx, s.StepType()))
 	}
 
 	// on_conflict applies to any step type, so validate it here rather than in a
@@ -478,13 +486,17 @@ func (c *Config) validateScriptStep(sctx string, s StepConfig, stepIDs map[strin
 		}
 	}
 
-	// An approval or workflow step only rejects an unparseable timeout, because
-	// unset means "no deadline" and that is a legitimate choice for a gate or a
-	// child workflow. A shell command must not get that: ParsedTimeout returns 0
-	// for unset and for garbage alike, and a script with no bound can hang a
-	// worker forever. So a script step requires a positive duration.
-	if d, err := time.ParseDuration(s.Timeout); err != nil || d <= 0 {
-		errs = append(errs, fmt.Errorf("%s: script step requires a positive timeout, got %q", sctx, s.Timeout))
+	// A shell command must always have a bound: ParsedTimeout returns 0 for
+	// unset and for garbage alike, and a script with no bound can hang a
+	// worker forever. A step that declares none gets the fleet default
+	// (settings.script_timeout, itself defaulting to 5m), so the bound is
+	// always there without every step having to spell it out. A declared
+	// timeout must be a positive duration — "0s" is not a way to say
+	// "unbounded", it is a way to say "kill it immediately".
+	if s.Timeout != "" {
+		if d, err := time.ParseDuration(s.Timeout); err != nil || d <= 0 {
+			errs = append(errs, fmt.Errorf("%s: script step timeout %q must be a positive duration (e.g. 15m)", sctx, s.Timeout))
+		}
 	}
 
 	// An env key becomes an environment variable name, and a name cannot be

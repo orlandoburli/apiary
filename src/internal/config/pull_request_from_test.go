@@ -48,11 +48,12 @@ func TestPullRequestFrom_AcceptedWithoutOutputSchema(t *testing.T) {
 	errsNotContain(t, cfg.Validate(), "pull_request_from")
 }
 
-// Only an agent step produces the structured output the mapping reads.
+// Only an agent or a script step produces the structured output the mapping
+// reads. A wait_for step produces none, so the mapping could never fire.
 func TestPullRequestFrom_RejectedOnNonAgentStep(t *testing.T) {
 	cfg := prFromConfig(config.StepConfig{
 		ID: "await-ci", Type: config.StepTypeWaitFor, PullRequestFrom: "pr_url",
 		WaitFor: &config.WaitForConfig{Kind: config.WaitKindCI},
 	})
-	errsContain(t, cfg.Validate(), "pull_request_from is only valid on an agent step")
+	errsContain(t, cfg.Validate(), "pull_request_from is only valid on an agent or script step")
 }
