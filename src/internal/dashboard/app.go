@@ -35,6 +35,7 @@ import (
 	"github.com/orlandoburli/apiary/internal/procstat"
 	"github.com/orlandoburli/apiary/internal/skills"
 	"github.com/orlandoburli/apiary/internal/state"
+	"github.com/orlandoburli/apiary/internal/version"
 )
 
 // refreshInterval controls how often the active tab re-queries the database.
@@ -134,6 +135,10 @@ func New(dbConn *db.Client, socketPath string, cfg *config.Config, logDir string
 // config file should not stop an operator opening the dashboard.
 func NewWithView(dbConn *db.Client, socketPath string, cfg *config.Config, logDir, view string) *App {
 	m := NewModel()
+	// Read once, here: the CLI's daily cache is the only source, so a dashboard
+	// that stays open for days simply keeps showing what was known when it
+	// started rather than growing a poll loop of its own.
+	m.LatestVersion = cachedLatestVersion()
 	if view == "" && cfg != nil {
 		view = cfg.Settings.Dashboard.DefaultView
 	}
@@ -3311,6 +3316,7 @@ func taskItemFromInternal(t model.InternalTask, bindings []model.SourceBinding, 
 		TaskID:               drillKeyFor(t, bindings), // legacy machinery key (== DrillKey)
 		Title:                t.Title,
 		Status:               string(t.State),
+		SourceStatus:         t.Metadata.State,
 		BlockedReason:        t.BlockedReason,
 		StartedAt:            &created,
 		InternalTaskID:       t.ID,
@@ -3555,6 +3561,10 @@ func (a *App) augmentTaskDetail(ctx context.Context, dbConn *db.Client, detail *
 	// (Phase 9's primary unit). Per-execution/instance outcomes remain visible in
 	// the Workflow Instances section below.
 	detail.Status = string(tk.State)
+	// The source item's own status, which the list column now shows in place of
+	// the lifecycle state — carried here too so the detail panel can show both
+	// side by side rather than hiding the displaced one.
+	detail.SourceStatus = tk.Metadata.State
 
 	if b, _ := dbConn.ListBindingsByTask(ctx, internalTaskID); len(b) > 0 {
 		detail.Bindings = mapBindings(b)
@@ -4291,7 +4301,13 @@ func (a *App) renderConfirmModal(view string) string {
 }
 
 func (a *App) renderTabs() string {
-	title := StyleHeader.Render(" APIARY ")
+	// The version rides inside the brand chip rather than beside it: a muted
+	// label out here would read as another tab, and the tab bar is where an
+	// operator answers "which build am I looking at" without leaving the
+	// dashboard to run `apiary version`. It is shown verbatim, dev builds
+	// included — "0.1.0-dev" is the truth about what is running, and hiding the
+	// suffix would make a stale local build look like a release.
+	title := StyleHeader.Render("APIARY") + StyleHeaderVersion.Render("v"+version.Version)
 	var tabs []string
 	for i, tab := range a.model.tabs {
 		style := StyleTab
@@ -4912,7 +4928,7 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 		// arbitrary agent of many; the step it is on is both true and more
 		// useful. The agent is still on the detail view, where it is accurate.
 		agent := progressCell(taskProgressOf(it), agentW)
-		status := taskStatusBadge(it.Status)
+		status := taskSourceStatusBadge(it)
 		when := taskWhen(it)
 		if selected {
 			cursor = StyleFocusedArrow.Render("▶") + " "
@@ -5172,6 +5188,12 @@ func (a *App) taskDetailLines(t *TasksTab) []string {
 	row("Task ID", StyleValueStrong.Render(d.TaskID))
 	row("Title", valueOr(d.Title, "—"))
 	row("Status", taskStatusBadge(d.Status))
+	// The list's STATUS column now shows the source item's own status, so the
+	// lifecycle state it displaced is only visible here — show both, labelled,
+	// rather than leaving the operator to infer one from the other.
+	if d.SourceStatus != "" {
+		row("Source", taskSourceStatusBadge(*d))
+	}
 	if d.OutstandingWorkflows > 0 {
 		row("Outstanding", fmt.Sprintf("%d workflow(s) running", d.OutstandingWorkflows))
 	}
@@ -7194,7 +7216,15 @@ func (a *App) renderFooter() string {
 		gap = 1
 	}
 	line := " " + left + strings.Repeat(" ", gap) + right
-	return fitLine(line, a.model.width)
+	footer := fitLine(line, a.model.width)
+	// The update notice is a second line rather than another segment on this
+	// one: it is not a hint, and squeezing it in here would mean clipping either
+	// it or the status the operator has to act on. View measures the footer with
+	// lipgloss.Height, so a second line costs the content a row and nothing else.
+	if notice := a.renderUpdateNotice(); notice != "" {
+		footer += "\n" + notice
+	}
+	return footer
 }
 
 // fkey is one key/label pair shown in the footer.
@@ -7444,6 +7474,44 @@ func taskStatusBadge(status string) string {
 	}
 
 	return style.Render(pad(truncate(valueOr(badgeLabel(status, canonical, reason), "—"), 8), 8))
+}
+
+// taskSourceStatusBadge renders the Tasks list's STATUS column, which shows the
+// bound source item's own status rather than Apiary's lifecycle state.
+//
+// The two answer different questions: the lifecycle state says what the engine
+// is doing, which is one drill-down away and already on the detail panel, while
+// the source status says whether the work is still live in the system it came
+// from — the question a scan of the list is actually asking. So the source
+// status takes the column and the lifecycle state keeps the detail panel, where
+// both can be labelled and neither is ambiguous. A task with no source binding
+// (or a source that exposes no status) has nothing to say here, and falls back
+// to the lifecycle badge the column used to show.
+//
+// Colour is deliberately conservative. Only the two values whose meaning is the
+// same in every source that emits them — open, closed — are coloured; anything
+// else stays muted, because a source's vocabulary is arbitrary text we cannot
+// interpret, and Jira's "In Review" is not Apiary's "running" no matter how
+// tempting the mapping looks.
+//
+// The width is enforced by truncation, not just padding, for the same reason as
+// in taskStatusBadge and more so: this is unbounded third-party text, so an
+// unclipped "In Review by QA" would push the row's remaining columns out of
+// alignment.
+func taskSourceStatusBadge(it TaskItem) string {
+	if it.SourceStatus == "" {
+		return taskStatusBadge(it.Status)
+	}
+
+	style := StyleMuted
+	switch strings.ToLower(strings.TrimSpace(it.SourceStatus)) {
+	case "closed":
+		style = StyleSuccess // settled: the source considers the work finished
+	case "open":
+		style = StyleWarning // live: still actionable in the source
+	}
+
+	return style.Render(pad(truncate(it.SourceStatus, 8), 8))
 }
 
 // badgeLabel picks the ≤8-char word shown in a status badge.
