@@ -76,11 +76,19 @@ Within that boundary:
 - **The working directory is resolved like an agent step's, minus the agent and runner rungs.**
   A script step has no agent; letting the default runner's `working_dir` apply would leak an LLM
   runner's cwd into a build.
-- **The timeout is required** and kills the whole **process group**, so a pipeline's children do
-  not survive it. The failure names the bound rather than reporting `signal: killed`, which is
-  indistinguishable from a crash.
-- **Captured output is capped** (256 KiB per stream, tail kept). It flows into the step's output
-  and from there into later prompts.
+- **The timeout always applies** — the step's own, or `settings.script_timeout`
+  (default 5m) when it declares none — and kills the whole **process group**, so
+  a pipeline's children do not survive it. The failure names the bound rather
+  than reporting `signal: killed`, which is indistinguishable from a crash.
+- **Captured output is capped** (256 KiB per stream, tail kept). It flows into
+  the step's output and from there into later prompts.
+- **`run:` is left byte-for-byte alone by the config loader**, like `prompt` and
+  `summary_prompt`. It is shell text: expansion would resolve a `$VAR` against
+  the *daemon's* environment at load time, so `run: echo "$BRANCH"` would print
+  the daemon's `BRANCH` — or nothing — instead of the step's own `env:` value,
+  and a `$3` or `$$` in the command would be blanked into nonsense. The script's
+  own shell does the substitution, at the right moment, in the script's
+  environment.
 - **No write-back channel.** `APIARY_PUBLISH` / `APIARY_SPAWN` / `APIARY_MEMORIZE` are not read
   from a script's output, so a script cannot comment on a ticket, spawn a task, or write
   persistent memory.

@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // scriptCfg builds a minimal config holding one workflow with the given steps.
 func scriptCfg(steps ...StepConfig) *Config {
@@ -14,8 +17,7 @@ func scriptCfg(steps ...StepConfig) *Config {
 	}
 }
 
-// scriptStep is a valid script step: run plus the positive timeout the
-// validator demands.
+// scriptStep is a valid script step: a run command and a positive timeout.
 func scriptStep() StepConfig {
 	return StepConfig{ID: "build", Type: StepTypeScript, Run: "make build", Timeout: "10m"}
 }
@@ -57,22 +59,63 @@ func TestScriptStep_RejectsPrompts(t *testing.T) {
 	}
 }
 
-// Unlike an approval or workflow step, a script step must carry a positive
-// timeout: ParsedTimeout returns 0 for unset and for garbage alike, and 0 means
-// "no bound" — which a shell command must never get.
-func TestScriptStep_TimeoutMustBePositive(t *testing.T) {
-	for _, timeout := range []string{"", "soon", "0s", "-5m"} {
+// A script step's timeout is optional — an unset one gets the fleet default
+// (settings.script_timeout, itself 5m) — but a declared one must be a
+// positive duration. "0s" is not a way to say "unbounded"; it is a way to say
+// "kill it immediately".
+func TestScriptStep_TimeoutIsOptionalButMustBePositiveWhenDeclared(t *testing.T) {
+	for _, timeout := range []string{"soon", "0s", "-5m"} {
 		s := scriptStep()
 		s.Timeout = timeout
-		if errs := scriptCfg(s).Validate(); !errsContain(errs, "script step requires a positive timeout") {
+		if errs := scriptCfg(s).Validate(); !errsContain(errs, "must be a positive duration") {
 			t.Errorf("timeout %q accepted: %v", timeout, errs)
 		}
 	}
 
 	s := scriptStep()
+	s.Timeout = ""
+	if errs := scriptCfg(s).Validate(); errsContain(errs, "timeout") {
+		t.Errorf("an unset timeout rejected: %v", errs)
+	}
+
+	s = scriptStep()
 	s.Timeout = "90s"
 	if errs := scriptCfg(s).Validate(); errsContain(errs, "timeout") {
 		t.Errorf("valid timeout rejected: %v", errs)
+	}
+}
+
+// The fleet-wide default is what makes an unset timeout safe: 5m, overridable
+// once in settings rather than in every step.
+func TestScriptTimeoutDuration_DefaultAndOverride(t *testing.T) {
+	if DefaultScriptTimeout != 5*time.Minute {
+		t.Errorf("DefaultScriptTimeout = %v, want 5m", DefaultScriptTimeout)
+	}
+	if got := (&Settings{}).ScriptTimeoutDuration(); got != DefaultScriptTimeout {
+		t.Errorf("unset script_timeout = %v, want %v", got, DefaultScriptTimeout)
+	}
+	if got := (&Settings{ScriptTimeout: "20m"}).ScriptTimeoutDuration(); got != 20*time.Minute {
+		t.Errorf("script_timeout 20m = %v, want 20m", got)
+	}
+	// An unparseable value falls back to the default rather than disabling the
+	// bound: a shell command with no bound can hang a worker forever.
+	if got := (&Settings{ScriptTimeout: "soon"}).ScriptTimeoutDuration(); got != DefaultScriptTimeout {
+		t.Errorf("unparseable script_timeout = %v, want the default %v", got, DefaultScriptTimeout)
+	}
+}
+
+// A `run` on a step that never runs a command would silently never apply: the
+// step does whatever its own type does and the command is ignored, which reads
+// as "the script ran and did nothing".
+func TestRunIsRejectedOnNonScriptSteps(t *testing.T) {
+	for _, typ := range []string{StepTypeAgent, StepTypeSplit, StepTypeApproval, StepTypeWaitFor, StepTypeWorkflow} {
+		s := scriptStep()
+		s.Type = typ
+		s.Agent = "architect"
+		s.Run = "./build.sh"
+		if errs := scriptCfg(s).Validate(); !errsContain(errs, "run is only valid on a script step") {
+			t.Errorf("a %s step with a run accepted: %v", typ, errs)
+		}
 	}
 }
 

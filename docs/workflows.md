@@ -343,7 +343,7 @@ tokens.
     set -euo pipefail
     go build ./... && go test ./... 2>&1 | tail -50
   working_dir: ./services/api        # step > workflow > the config's directory
-  timeout: 15m                       # required; the step is killed when it elapses
+  timeout: 15m                       # optional; defaults to settings.script_timeout (5m)
   env:
     BRANCH: ${{ memory.branch }}     # env VALUES are rendered; `run:` never is
   output:                            # optional: stdout must be one JSON object
@@ -367,9 +367,9 @@ edges.
 
 | Field | Description |
 |---|---|
-| `run` | The command, executed as `sh -c <run>`. Required, and never templated — see [The security model](#the-security-model). It is `sh`, not bash: bash-only syntax needs an explicit `bash -c '…'` or a script file, and `set -o pipefail` fails outright where `sh` is dash |
+| `run` | The command, executed as `sh -c <run>`. Required, and never templated — see [The security model](#the-security-model). It is `sh`, not bash: bash-only syntax needs an explicit `bash -c '…'` or a script file, and `set -o pipefail` fails outright where `sh` is dash. Only valid on a script step: `apiary validate` rejects a `run` on any other step type, since it would silently never apply |
 | `working_dir` | [Working directory](runners.md#working-directory) for the command: step > workflow > the directory holding `apiary.yaml`. The agent and runner rungs of the agent chain do not apply — a script has no agent |
-| `timeout` | **Required**, and it must parse as a positive Go duration (`15m`, `90s`). `apiary validate` rejects a script step without one: an unbounded shell command can hang a worker forever |
+| `timeout` | Optional, and it must parse as a positive Go duration (`15m`, `90s`) when declared. A step that declares none runs under `settings.script_timeout` (default **5m**), so the bound is always there — an unbounded shell command could hang a worker forever — even though writing one is optional |
 | `env` | Step-scope environment variables — the only channel through which task- and memory-derived values reach the command, and their values are rendered. Keys must be non-empty and contain no `=` or whitespace |
 | `output` | JSON Schema for the step's structured output (alias: `output_schema`). When declared, stdout is read as one JSON object — see [Reading the result](#reading-the-result) |
 | `memory` | `memory.write: [field, …]` persists fields of the parsed `output` into workflow memory. `memory.read` / `memory.recall` have no effect: there is no prompt to inject anything into |
@@ -406,10 +406,11 @@ can edit `apiary.yaml`**. Within it:
 - **The working directory** resolves like an agent step's, minus the agent and
   runner rungs: a script has no agent, and letting the default runner's
   `working_dir` apply would leak an LLM runner's cwd into a build.
-- **The timeout is required** and kills the whole **process group** when it
-  elapses, so a pipeline's children do not survive it (on Windows only the
-  direct `sh` child can be terminated). The failure names the bound — "exceeded
-  its 15m timeout and was killed after …" — rather than reporting
+- **The timeout always applies** — the step's own, or `settings.script_timeout`
+  (default 5m) when it declares none — and kills the whole **process group**
+  when it elapses, so a pipeline's children do not survive it (on Windows only
+  the direct `sh` child can be terminated). The failure names the bound —
+  "exceeded its 15m timeout and was killed after …" — rather than reporting
   `signal: killed`, which is indistinguishable from a crash.
 - **Captured output is capped** at 256 KiB per stream, tail kept, with a note
   saying how much was dropped. The output flows into the step's output and from
@@ -421,12 +422,14 @@ can edit `apiary.yaml`**. Within it:
 - **No sandbox.** The Docker sandbox belongs to agent subprocesses; a script
   step runs on the host, like `notifications[].run`.
 
-!!! note "`run:` still goes through the config loader's environment expansion"
-    Like every other scalar in `apiary.yaml`, `run:` has `$VAR` / `${VAR}`
-    references expanded against the **daemon's** environment at load time —
-    `${{ … }}` is left alone. So `echo "$BRANCH"` in `run:` resolves (or blanks)
-    before the script ever runs, and never sees the step's `env:` value. Read a
-    step variable with `printenv BRANCH`, or pass it as an argument.
+!!! note "`run:` is left byte-for-byte alone by the config loader"
+    `run:` is shell text, so — like `prompt` and `summary_prompt` — the
+    loader does not expand it. A `$VAR` in the command reaches the shell
+    intact and is substituted by the shell itself, in the script's own
+    environment: `run: echo "$BRANCH"` prints the step's `BRANCH` from its
+    `env:`, not the daemon's, and it is never blanked at load time the way
+    `$3` or `$$` in an expanded scalar would be. Read a step variable with
+    `printenv BRANCH`, or pass it as an argument.
 
 #### Reading the result
 
