@@ -41,6 +41,30 @@ func (c *Config) ResolveWorkingDir(agent AgentConfig, workflowDir, stepDir strin
 	return base
 }
 
+// ResolveScriptWorkingDir picks the process working directory for one script
+// step.
+//
+// It reuses the agent chain minus the agent and runner rungs: a script step has
+// no agent, so passing config.AgentConfig{} to ResolveWorkingDir would fall
+// through to the default runner's working_dir — an LLM runner's cwd leaking
+// into a build script. The chain is step → workflow → config dir, and it keeps
+// the documented property that it never yields "/" by default.
+func (c *Config) ResolveScriptWorkingDir(workflowDir, stepDir string) string {
+	base := c.Dir()
+	if base == "" {
+		if wd, err := os.Getwd(); err == nil {
+			base = wd
+		}
+	}
+
+	for _, candidate := range []string{stepDir, workflowDir} {
+		if dir := expandDir(candidate, base); dir != "" {
+			return dir
+		}
+	}
+	return base
+}
+
 // runnerWorkingDir returns the working_dir declared in the config block of the
 // runner this agent uses (its own, or the global default_runner).
 func (c *Config) runnerWorkingDir(agent AgentConfig) string {

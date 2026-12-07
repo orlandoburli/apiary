@@ -54,6 +54,41 @@ func TestPullRequestFrom_LinksReportedPR(t *testing.T) {
 	}
 }
 
+// A script that opened a pull request links it too. The mapping is the same
+// field the agent step uses, and it is what makes a following
+// `wait_for {kind: ci}` able to find the PR for a task whose source cannot
+// enumerate pull requests itself — which is exactly the pipeline a script
+// step exists to make deterministic.
+func TestPullRequestFrom_ScriptStepLinksReportedPR(t *testing.T) {
+	runner := &fakeScriptRunner{fallback: ScriptResult{
+		Stdout:   `{"pr_url":"https://github.com/acme/widgets/pull/42"}`,
+		ExitCode: 0,
+	}}
+	side := &fakeSide{}
+	store := newFakeStore()
+	store.bindings["c1"] = []model.SourceBinding{{TaskID: "c1", SourceID: "jira", SourceItemID: "PSP-49"}}
+	eng := testEngineWithScriptRunner(baseCfg(), store, &fakeExecutor{}, side, runner)
+
+	wf := config.WorkflowConfig{ID: "impl", Steps: []config.StepConfig{{
+		ID: "open-pr", Type: config.StepTypeScript, Run: "gh pr create", Timeout: "1m",
+		PullRequestFrom: "pr_url",
+		OutputSchema: &config.OutputSchema{
+			Type:       "object",
+			Properties: map[string]config.SchemaField{"pr_url": {Type: "string"}},
+		},
+	}}}
+
+	if _, success, _ := eng.RunInstance(context.Background(), wf, model.InternalTask{ID: "c1"}); !success {
+		t.Fatal("a script step that opened a PR must pass")
+	}
+	if len(side.linkedPRs) != 1 {
+		t.Fatalf("expected one linked PR from the script step, got %+v", side.linkedPRs)
+	}
+	if got := side.linkedPRs[0].Number; got != 42 {
+		t.Errorf("PR number = %d, want 42", got)
+	}
+}
+
 // A step that declares the mapping but reports no PR (nothing to do, no PR
 // opened) links nothing and does not fail.
 func TestPullRequestFrom_NoURLIsNoOp(t *testing.T) {
