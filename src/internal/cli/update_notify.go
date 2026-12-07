@@ -2,31 +2,43 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"time"
 
-	"github.com/Masterminds/semver/v3"
 	"github.com/creativeprojects/go-selfupdate"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/orlandoburli/apiary/internal/updatecheck"
 	"github.com/orlandoburli/apiary/internal/version"
 )
 
 // updateCheckInterval is how often the CLI checks GitHub for a newer release.
+// The cadence stays here, next to the only code that talks to the network;
+// internal/updatecheck owns the cache format and the comparison rule, not the
+// policy of when to refresh.
 const updateCheckInterval = 24 * time.Hour
 
 // updateCheckTimeout bounds the once-a-day network call so a slow or offline
 // connection never stalls the CLI noticeably.
 const updateCheckTimeout = 3 * time.Second
 
-// updateCheckState is the on-disk cache of the last update check.
-type updateCheckState struct {
-	CheckedAt time.Time `json:"checked_at"`
-	Latest    string    `json:"latest_version"`
+// The cache format and the "is this newer" rule live in internal/updatecheck so
+// the dashboard's footer notice reads the very same file and can never disagree
+// with the notice printed here. These names are kept as thin delegates — the
+// call sites below read the same as they always did, and the package boundary
+// is where the format is now defined.
+type updateCheckState = updatecheck.State
+
+func updateCheckStatePath() (string, error) { return updatecheck.Path() }
+
+func loadUpdateCheckState(path string) updateCheckState { return updatecheck.Load(path) }
+
+func saveUpdateCheckState(path string, state updateCheckState) { updatecheck.Save(path, state) }
+
+func newerVersionAvailable(current, latest string) bool {
+	return updatecheck.NewerAvailable(current, latest)
 }
 
 // maybeNotifyUpdate prints a stderr notice when a newer release is known to
@@ -94,53 +106,4 @@ func refreshUpdateCheckState(ctx context.Context) updateCheckState {
 		state.Latest = latest.Version()
 	}
 	return state
-}
-
-// newerVersionAvailable reports whether latest is a strictly newer semver
-// than current. Unknown or unparsable versions never notify.
-func newerVersionAvailable(current, latest string) bool {
-	if latest == "" {
-		return false
-	}
-	cur, err := semver.NewVersion(current)
-	if err != nil {
-		return false
-	}
-	lat, err := semver.NewVersion(latest)
-	if err != nil {
-		return false
-	}
-	return lat.GreaterThan(cur)
-}
-
-func updateCheckStatePath() (string, error) {
-	dir, err := os.UserCacheDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "apiary", "update-check.json"), nil
-}
-
-func loadUpdateCheckState(path string) updateCheckState {
-	var state updateCheckState
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return updateCheckState{}
-	}
-	if err := json.Unmarshal(data, &state); err != nil {
-		return updateCheckState{}
-	}
-	return state
-}
-
-func saveUpdateCheckState(path string, state updateCheckState) {
-	data, err := json.Marshal(state)
-	if err != nil {
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return
-	}
-	// Best-effort cache: ignore write errors (read-only HOME, etc.).
-	_ = os.WriteFile(path, data, 0o600)
 }

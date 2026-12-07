@@ -29,6 +29,14 @@ var (
 			Background(ColorFocused).
 			Padding(0, 1)
 
+	// Version chip that follows the brand title. Same background so the two
+	// read as one chip, but not bold: the product name stays the first thing
+	// the eye lands on, and the version is there when it is asked for.
+	StyleHeaderVersion = lipgloss.NewStyle().
+				Foreground(lipgloss.Color("231")).
+				Background(ColorFocused).
+				Padding(0, 1)
+
 	// Inactive / active tab chips.
 	StyleTab = lipgloss.NewStyle().
 			Foreground(ColorMuted).

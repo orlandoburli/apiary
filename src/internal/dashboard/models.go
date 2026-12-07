@@ -88,6 +88,12 @@ type Model struct {
 	notice      string    // one-line result banner for the last IPC action
 	noticeIsErr bool      // render the banner as an error
 	noticeUntil time.Time // banner expiry; zero means no banner
+
+	// LatestVersion is the newest release the CLI's once-a-day update check has
+	// already cached, or "" when nothing is known. It is read once at startup
+	// (see cachedLatestVersion) and never fetched from here, so the footer
+	// notice can only appear once some CLI invocation has refreshed the cache.
+	LatestVersion string
 }
 
 // MetricsWindow is the look-back over which the Overview and Workflows tabs
@@ -477,6 +483,16 @@ type TaskItem struct {
 	StepPosition  int    // 1-based position in the workflow; 0 when unknown
 	StepTotal     int    // steps in the workflow; 0 when unknown
 	LiveInstances int    // live instances; >1 renders a fan-out marker
+
+	// SourceStatus is the bound source item's own status — GitHub's open/closed,
+	// a Jira status name, a Plane state name — mirrored onto the task by the
+	// binder and rewritten on every poll, so it is already as fresh as the
+	// source is. It takes the Tasks list's STATUS column because "is this still
+	// live work" is the question the list exists to answer; Apiary's own
+	// lifecycle state stays on the detail panel, where both can be labelled.
+	// Empty for a task with no source binding, or whose source exposes no
+	// status — there the column falls back to the lifecycle badge.
+	SourceStatus string
 
 	Bindings     []SourceBindingItem    // source items bound to this task
 	Lineage      []TaskLineageItem      // ancestors root-first incl. self (detail only)
