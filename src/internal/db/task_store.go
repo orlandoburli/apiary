@@ -351,6 +351,12 @@ type TaskListFilter struct {
 	// the config does not know.
 	TicketsOnly      bool
 	NonTicketSources []string
+	// Status keeps only tasks whose displayed status is exactly this value:
+	// the bound source item's own state (metadata.State) when the task has one,
+	// otherwise the lifecycle state. It is the same precedence the dashboard's
+	// STATUS column renders with, so a status filter can never keep a row the
+	// column disagrees with. Empty means no status filter.
+	Status string
 }
 
 // TaskCursor marks the last row of a page so the next page can continue after
@@ -403,6 +409,16 @@ func (s *InternalTaskStore) ListTasksPage(ctx context.Context, filter TaskListFi
 		   OR EXISTS (SELECT 1 FROM source_bindings b WHERE b.task_id = t.id
 		              AND (LOWER(b.source_item_id) LIKE ? ESCAPE '\' OR LOWER(COALESCE(b.source_item_number,'')) LIKE ? ESCAPE '\')))`)
 		args = append(args, pat, pat, pat, pat, pat)
+	}
+	if filter.Status != "" {
+		// The source state lives in a JSON column, so it is read with
+		// json_extract rather than compared as text. json_valid guards the read:
+		// a row whose metadata is not JSON (or is NULL) must fall back to the
+		// lifecycle state rather than abort the whole query, and SQLite evaluates
+		// CASE branches lazily so the guarded json_extract never runs on it.
+		where = append(where, `COALESCE(NULLIF(CASE WHEN json_valid(t.metadata)
+		                                              THEN json_extract(t.metadata, '$.State') END, ''), t.state) = ?`)
+		args = append(args, filter.Status)
 	}
 	args = append(args, limit)
 
