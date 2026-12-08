@@ -42,6 +42,12 @@ type Model struct {
 	pickerTaskID     string // focused task at open time; empty means nothing was focused
 	pickerStandalone bool   // run with no source item even though one is focused
 
+	// Status filter picker (Shift+F on the Tasks list). Same dialog treatment as
+	// the workflow picker, over the statuses the list can actually show.
+	statusPickerActive bool
+	statusPickerIdx    int
+	statusPickerOpts   []string // row 0 is "all statuses"; the rest are TasksTab.StatusChoices
+
 	// Approval sheet (a, y, or n on a parked request). Renders the request's
 	// declared outcomes and fields, takes an optional reason, and posts decision
 	// + outcome + values + feedback in one response. See approval_form.go.
@@ -49,7 +55,7 @@ type Model struct {
 	approvalReq      *db.ApprovalRequest
 	approvalOutcomes []db.ApprovalOutcome // the gate's answers; the implicit pair when undeclared
 	approvalOutcome  int                  // the radio selection, which is what gets submitted
-	approvalCursor   int                  // the ▶ row; enter moves it into approvalOutcome
+	approvalCursor   int                  // the ▶ row; space moves it into approvalOutcome
 	approvalFocus    int                  // which section owns the cursor (approvalFocus*)
 	approvalIdx      int                  // cursor over the field rows
 	approvalVals     map[string]any       // committed values, by field name
@@ -329,8 +335,12 @@ type TasksTab struct {
 	ScrollOffset int    // first visible row index
 	FilterText   string // current filter query
 	FilterActive bool   // true while typing a filter
-	SortField    string // "time" | "status" | "agent"  (default "time")
-	SortAsc      bool
+	// SortField is "time" (default), "status", "agent", "number", "title" or
+	// "updated". "status" sorts on the value the STATUS column shows — the
+	// source item's own status, or the lifecycle state when there is none — not
+	// on the lifecycle state alone, so the ordering matches the column.
+	SortField string
+	SortAsc   bool
 
 	// TicketsOnly hides rows with no real ticket behind them — scheduled
 	// routine runs and other plugin-sourced work items — keeping only tasks
@@ -343,6 +353,20 @@ type TasksTab struct {
 	// through routine/scheduled noise. Toggled with Shift+A; jumping here from
 	// the Overview badge (also Shift+A) turns it on (#476).
 	ApprovalsOnly bool
+
+	// StatusFilter keeps only tasks whose displayed status — the STATUS column's
+	// value, see displayedTaskStatus — is exactly this string. Empty means no
+	// status filter. It is set from the Shift+F picker rather than typed, because
+	// a source status is arbitrary third-party text ("In Review") and an operator
+	// cannot be expected to spell it.
+	StatusFilter string
+
+	// StatusChoices are the displayed statuses the Shift+F picker offers: every
+	// one seen in a page that has landed, kept as a union. They have to outlive
+	// the query they came from — once a status filter is on, the query returns
+	// only matching rows, so deriving the choices from the loaded history alone
+	// would leave the picker offering nothing but the status already chosen.
+	StatusChoices []string
 }
 
 // WorkflowInstanceItem is a workflow instance bound to a task, with its steps,

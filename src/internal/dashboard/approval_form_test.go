@@ -234,7 +234,7 @@ func TestApprovalSheetShowsContext(t *testing.T) {
 	}
 }
 
-// ↑/↓ move the ▶ cursor without deciding; enter turns the cursor into the
+// ↑/↓ move the ▶ cursor without deciding; space turns the cursor into the
 // selection and must not submit. Digits and ←/→ select directly.
 func TestApprovalSheetOutcomeSelection(t *testing.T) {
 	req := &db.ApprovalRequest{
@@ -258,11 +258,11 @@ func TestApprovalSheetOutcomeSelection(t *testing.T) {
 		t.Fatalf("cursor=%d selected=%d; down should move only the cursor",
 			a.model.approvalCursor, a.model.approvalOutcome)
 	}
-	if _, cmd := a.handleApprovalFormKey("enter"); cmd != nil {
-		t.Fatal("enter on an outcome selects it; it must not submit")
+	if _, cmd := a.handleApprovalFormKey(" "); cmd != nil {
+		t.Fatal("space on an outcome selects it; it must not submit")
 	}
 	if a.model.approvalOutcome != 2 {
-		t.Fatalf("enter selected %d, want 2", a.model.approvalOutcome)
+		t.Fatalf("space selected %d, want 2", a.model.approvalOutcome)
 	}
 
 	// A digit jumps and selects.
@@ -374,9 +374,10 @@ func TestOverviewShowsPendingApprovals(t *testing.T) {
 	}
 }
 
-// The gate's message is markdown, and the form must keep its shape. It used to
-// be word-wrapped into one yellow paragraph, which collapsed every line break,
-// list item and code block into prose.
+// The gate's message is markdown, and the preview must keep its shape: it used
+// to be word-wrapped into one yellow paragraph, which collapsed every line
+// break, list item and code block into prose. The preview shows only the first
+// lines, so the rest is checked through the pointer instead of the text.
 func TestApprovalFormRendersMessageAsMarkdown(t *testing.T) {
 	a := newFormApp()
 	a.model.width, a.model.height = 100, 40
@@ -385,14 +386,18 @@ func TestApprovalFormRendersMessageAsMarkdown(t *testing.T) {
 	a.openApprovalForm(req)
 
 	out := stripANSI(a.renderApprovalForm(""))
-	for _, want := range []string{"migrations applied", "smoke tests green", "Proceed?"} {
+	for _, want := range []string{"Release 2.4 is staged.", "migrations applied"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("form is missing %q:\n%s", want, out)
 		}
 	}
-	// The two bullets are separate lines, not one run-together sentence.
+	// The bullets are separate lines, not one run-together sentence.
 	if strings.Contains(out, "migrations applied smoke tests green") {
 		t.Fatalf("list items were collapsed into a paragraph:\n%s", out)
+	}
+	// What the preview dropped is still reachable, and the sheet says where.
+	if !strings.Contains(out, "apiary approvals wf-1:gate") {
+		t.Fatalf("the preview does not point at the full text:\n%s", out)
 	}
 }
 

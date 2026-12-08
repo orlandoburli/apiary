@@ -429,6 +429,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			t.ListWindow = msg.limit
 			t.ListOldestAt, t.ListOldestID = msg.oldestAt, msg.oldestID
 			t.ListHasMore = msg.hasMore
+			a.noteTaskStatuses(msg.items)
 			if t.SelectedIdx >= len(msg.items) {
 				t.SelectedIdx = 0
 			}
@@ -447,6 +448,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				t.History = append(t.History, msg.items...)
 				t.ListWindow = len(t.History)
 				t.ListOldestAt, t.ListOldestID = msg.oldestAt, msg.oldestID
+				a.noteTaskStatuses(msg.items)
 			}
 		}
 
@@ -834,6 +836,12 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.handleWorkflowPickerKey(key)
 	}
 
+	// So does the status filter picker: its rows are chosen with the same
+	// navigation keys that move the task cursor underneath it.
+	if a.model.statusPickerActive {
+		return a.handleStatusPickerKey(key)
+	}
+
 	// So does the approval form — its text fields consume printable keys, so no
 	// global shortcut may fire underneath it. Both guards sit above the global
 	// single-letter bindings: below them, typing a note into a field ran q (quit
@@ -1079,6 +1087,16 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			t.SelectedIdx = 0
 			return a, a.resetTaskList(t)
 		}
+	case "F":
+		// Choose the status to filter the list by. A picker rather than a typed
+		// filter because the column shows a source's own vocabulary — "In
+		// Review", "open" — which an operator cannot be expected to spell, and
+		// because only the statuses actually present are worth offering.
+		if a.model.ActiveTab() == "Tasks" && a.model.tasksTab != nil && a.model.tasksTab.View == TaskViewList {
+			if !a.openStatusPicker() {
+				return a, noticeCmd("No statuses to filter by yet — no tasks loaded", false)
+			}
+		}
 	case "r":
 		a.model.loading = true
 		return a, a.fetchActiveTab()
@@ -1125,9 +1143,14 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case "esc":
-		// Clear a confirmed filter (typing-mode esc is handled up top).
-		if t := a.model.tasksTab; a.model.ActiveTab() == "Tasks" && t != nil && t.FilterText != "" {
+		// Clear a confirmed filter (typing-mode esc is handled up top). The
+		// status filter is cleared with the text one: both narrow the same list,
+		// and an operator who wants the list back should not have to work out
+		// which of them is hiding their rows.
+		if t := a.model.tasksTab; a.model.ActiveTab() == "Tasks" && t != nil &&
+			(t.FilterText != "" || t.StatusFilter != "") {
 			t.FilterText = ""
+			t.StatusFilter = ""
 			t.SelectedIdx = 0
 			return a, a.resetTaskList(t)
 		}
@@ -3214,7 +3237,7 @@ type taskListFilter struct {
 // key returns a string that changes whenever the filter would change the
 // result set.
 func (f taskListFilter) key() string {
-	return fmt.Sprintf("%q|%t|%t|%q", f.Text, f.ApprovalsOnly, f.TicketsOnly, f.NonTicketSources)
+	return fmt.Sprintf("%q|%t|%t|%q|%q", f.Text, f.ApprovalsOnly, f.TicketsOnly, f.NonTicketSources, f.Status)
 }
 
 // taskListFilter builds the query filter for the tab's current text filter and
@@ -3230,6 +3253,7 @@ func (a *App) taskListFilter(t *TasksTab) taskListFilter {
 	f.Text = t.FilterText
 	f.ApprovalsOnly = t.ApprovalsOnly
 	f.TicketsOnly = t.TicketsOnly
+	f.Status = t.StatusFilter
 	if t.TicketsOnly && a.cfg != nil {
 		// Mirror isTicketSource: a source the config does not know counts as a
 		// ticket, so the exclusion list is the sources it knows are not.
@@ -4219,6 +4243,9 @@ func (a *App) View() string {
 	if a.model.pickerActive {
 		view = a.renderWorkflowPicker(view)
 	}
+	if a.model.statusPickerActive {
+		view = a.renderStatusPicker(view)
+	}
 	if a.model.approvalActive {
 		view = a.renderApprovalForm(view)
 	}
@@ -4777,11 +4804,11 @@ func (a *App) renderTasksTab(height int) string {
 
 // approvalsEmptyMessage explains why the approvals-only view (Shift+A) has
 // nothing to show. "Nothing is waiting on approval right now" is only true
-// when that is actually the case — TicketsOnly (Shift+T) and the text filter
-// both compose with ApprovalsOnly as a strict AND in filteredTasks, so a
-// leftover toggle from earlier in the session can hide a real pending
-// approval while this view claims there is none. That is the one thing this
-// view exists to never do (#476), so when the unfiltered history has
+// when that is actually the case — TicketsOnly (Shift+T), the status filter
+// (Shift+F) and the text filter all compose with ApprovalsOnly as a strict AND
+// in filteredTasks, so a leftover filter from earlier in the session can hide a
+// real pending approval while this view claims there is none. That is the one
+// thing this view exists to never do (#476), so when the unfiltered history has
 // approval-waiting tasks that some other active filter is hiding, say so
 // instead.
 func (a *App) approvalsEmptyMessage(t *TasksTab) string {
@@ -4798,18 +4825,25 @@ func (a *App) approvalsEmptyMessage(t *TasksTab) string {
 	if waiting == 1 {
 		plural = ""
 	}
-	switch {
-	case t.TicketsOnly && t.FilterText != "":
-		return fmt.Sprintf("%d task%s waiting on approval, hidden by tickets-only and the filter — Shift+T and esc to show them", waiting, plural)
-	case t.TicketsOnly:
-		return fmt.Sprintf("%d task%s waiting on approval, hidden by tickets-only — Shift+T to include routine/plugin-sourced runs", waiting, plural)
-	case t.FilterText != "":
-		return fmt.Sprintf("%d task%s waiting on approval, hidden by the filter — esc to clear it", waiting, plural)
-	default:
+	// Name every filter that is on, so one press clears each of them; the
+	// operator cannot see the rows, so they cannot work out which filter it is.
+	var hiding []string
+	if t.TicketsOnly {
+		hiding = append(hiding, "tickets-only (Shift+T)")
+	}
+	if t.StatusFilter != "" {
+		hiding = append(hiding, fmt.Sprintf("status %q (Shift+F)", t.StatusFilter))
+	}
+	if t.FilterText != "" {
+		hiding = append(hiding, "the filter (esc)")
+	}
+	if len(hiding) == 0 {
 		// Every other active filter was ruled out above, so filteredTasks and
 		// this count should agree — fall back rather than assert a mismatch.
 		return "Nothing is waiting on approval right now"
 	}
+	return fmt.Sprintf("%d task%s waiting on approval, hidden by %s",
+		waiting, plural, strings.Join(hiding, " and "))
 }
 
 func (a *App) renderTaskList(t *TasksTab, height int) string {
@@ -4820,6 +4854,8 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 			msg = a.approvalsEmptyMessage(t)
 		} else if t.FilterText != "" {
 			msg = "No tasks match filter"
+		} else if t.StatusFilter != "" {
+			msg = fmt.Sprintf("No tasks with status %q — Shift+F to pick another, esc to clear", t.StatusFilter)
 		} else if t.TicketsOnly {
 			msg = "No ticket-bound tasks (Shift+T to show routine/plugin-sourced runs too)"
 		}
@@ -4830,6 +4866,9 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 		if t.ApprovalsOnly {
 			title += " [⏸ approvals]"
 		}
+		if t.StatusFilter != "" {
+			title += " [status:" + t.StatusFilter + "]"
+		}
 		if t.FilterActive {
 			title += " [/" + t.FilterText + "▌]"
 		} else if t.FilterText != "" {
@@ -4838,36 +4877,10 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 		return a.box(title, StyleMuted.Render(msg)+"\n", height)
 	}
 
-	const (
-		cursorW  = 2
-		baseNumW = 10
-		maxNumW  = 40 // cap so one long reference can't collapse TASK to its floor
-		agentW   = 16 // width of the progress column (formerly AGENT)
-		statusW  = 8
-		whenW    = 11
-	)
-	// The # column used to be a fixed 10 chars, truncated from the tail. That
-	// is fine for short references ("#412", "ERP-42") but a routine occurrence
-	// id ("<routine>@<RFC3339 instant>", issue #472) is 29+ chars, and its
-	// distinguishing part — the timestamp — is exactly what a tail-truncated
-	// column cuts off. Size the column to the widest reference actually on
-	// screen; the room comes out of TASK below, which already has its own
-	// floor and is the more compressible of the two (a truncated title is
-	// still readable; a routine reference missing its occurrence is not).
-	numW := baseNumW
-	for _, it := range items {
-		if n := len([]rune(valueOr(it.Number, "—"))); n > numW {
-			numW = n
-		}
-	}
-	if numW > maxNumW {
-		numW = maxNumW
-	}
-	inner := a.model.width - 2
-	titleW := inner - cursorW - numW - agentW - statusW - whenW - 5
-	if titleW < 10 {
-		titleW = 10
-	}
+	// The layout comes from the built-in widths plus settings.dashboard.columns;
+	// see taskColumnWidths. A column the operator hid is absent from both the
+	// header and every row, and the space it would have taken goes to TASK.
+	cols := a.taskColumnWidths(items)
 
 	var b strings.Builder
 
@@ -4879,6 +4892,9 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 	}
 	if t.ApprovalsOnly {
 		parts = append(parts, "⏸ approvals")
+	}
+	if t.StatusFilter != "" {
+		parts = append(parts, "status:"+t.StatusFilter)
 	}
 	if t.FilterActive {
 		parts = append(parts, "/"+t.FilterText+"▌")
@@ -4896,8 +4912,23 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 		title += " [" + strings.Join(parts, " ") + "]"
 	}
 
-	header := pad("", cursorW) + " " + pad("#", numW) + " " + pad("TASK", titleW) + " " + pad("STEP", agentW) + " " + pad("STATUS", statusW) + " " + "WHEN"
-	b.WriteString(StyleTableHeader.Render(header) + "\n")
+	headerCells := []string{pad("", taskCursorW)}
+	if cols.number > 0 {
+		headerCells = append(headerCells, pad("#", cols.number))
+	}
+	if cols.title > 0 {
+		headerCells = append(headerCells, pad("TASK", cols.title))
+	}
+	if cols.step > 0 {
+		headerCells = append(headerCells, pad("STEP", cols.step))
+	}
+	if cols.status > 0 {
+		headerCells = append(headerCells, pad("STATUS", cols.status))
+	}
+	if cols.when > 0 {
+		headerCells = append(headerCells, "WHEN")
+	}
+	b.WriteString(StyleTableHeader.Render(strings.Join(headerCells, " ")) + "\n")
 
 	rowsAvail := height - 3 // borders + header
 	if rowsAvail < 1 {
@@ -4921,27 +4952,58 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 		it := items[i]
 		selected := i == t.SelectedIdx
 		cursor := "  "
-		num := pad(format.TruncateMiddle(valueOr(it.Number, "—"), numW), numW)
-		titleText := pad(truncate(valueOr(it.Title, it.TaskID), titleW), titleW)
-		// The agent column used to live here. An agent is a property of a step,
-		// not of a task, so for a task running several steps it showed one
-		// arbitrary agent of many; the step it is on is both true and more
-		// useful. The agent is still on the detail view, where it is accurate.
-		agent := progressCell(taskProgressOf(it), agentW)
-		status := taskSourceStatusBadge(it)
-		when := taskWhen(it)
 		if selected {
 			cursor = StyleFocusedArrow.Render("▶") + " "
-			num = StyleSelectedRow.Render(num)
-			titleText = StyleSelectedRow.Render(titleText)
-			agent = StyleSelectedRow.Render(agent)
-			status = StyleSelectedRow.Render(status)
-			when = StyleSelectedRow.Render(when)
-		} else {
-			num = StyleAccent.Render(num)
-			when = StyleMuted.Render(when)
 		}
-		b.WriteString(cursor + " " + num + " " + titleText + " " + agent + " " + status + " " + when + "\n")
+		cells := []string{cursor}
+		if cols.number > 0 {
+			num := pad(format.TruncateMiddle(valueOr(it.Number, "—"), cols.number), cols.number)
+			if selected {
+				num = StyleSelectedRow.Render(num)
+			} else {
+				num = StyleAccent.Render(num)
+			}
+			cells = append(cells, num)
+		}
+		if cols.title > 0 {
+			titleText := pad(truncate(valueOr(it.Title, it.TaskID), cols.title), cols.title)
+			if selected {
+				titleText = StyleSelectedRow.Render(titleText)
+			}
+			cells = append(cells, titleText)
+		}
+		if cols.step > 0 {
+			// The agent column used to live here. An agent is a property of a
+			// step, not of a task, so for a task running several steps it showed
+			// one arbitrary agent of many; the step it is on is both true and
+			// more useful. The agent is still on the detail view, where it is
+			// accurate.
+			agent := progressCell(taskProgressOf(it), cols.step)
+			if selected {
+				agent = StyleSelectedRow.Render(agent)
+			}
+			cells = append(cells, agent)
+		}
+		if cols.status > 0 {
+			status := taskSourceStatusBadge(it, cols.status)
+			if selected {
+				status = StyleSelectedRow.Render(status)
+			}
+			cells = append(cells, status)
+		}
+		if cols.when > 0 {
+			when := taskWhen(it)
+			if cols.whenClipped {
+				when = pad(truncate(when, cols.when), cols.when)
+			}
+			if selected {
+				when = StyleSelectedRow.Render(when)
+			} else {
+				when = StyleMuted.Render(when)
+			}
+			cells = append(cells, when)
+		}
+		b.WriteString(strings.Join(cells, " ") + "\n")
 	}
 	// A "load more" hint takes the row under the last task when the window
 	// reaches the end of the loaded list and an older page is available (or
@@ -5012,8 +5074,31 @@ func (a *App) hasTicket(it TaskItem) bool {
 	return false
 }
 
+// displayedTaskStatus is the value the Tasks list's STATUS column shows for a
+// row: the bound source item's own status, or the task's lifecycle state when
+// it has none.
+//
+// It is deliberately the same precedence taskSourceStatusBadge renders with, and
+// it is what both the "status" sort and the status filter key on. Sorting or
+// filtering on the lifecycle state alone made the list order and narrow by one
+// thing while the column showed another — the column says "open", the sort says
+// "running" — which is worse than having no sort at all, because the operator
+// cannot tell which one the list is telling the truth about.
+//
+// The fallback is the stored lifecycle state rather than the badge's short label
+// (which renames a blocked state to its reason): the status filter has to express
+// the same predicate in SQL over internal_tasks.state, and a render-time renaming
+// has no counterpart there. For every state the current build writes the two are
+// the same string, so the column and this key agree.
+func displayedTaskStatus(it TaskItem) string {
+	if it.SourceStatus == "" {
+		return it.Status
+	}
+	return it.SourceStatus
+}
+
 // filteredTasks returns the task list after applying the tickets-only toggle,
-// the text filter, and sort.
+// the status filter, the text filter, and sort.
 func (a *App) filteredTasks(t *TasksTab) []TaskItem {
 	out := t.History
 	if t.TicketsOnly {
@@ -5029,6 +5114,15 @@ func (a *App) filteredTasks(t *TasksTab) []TaskItem {
 		var filtered []TaskItem
 		for _, it := range out {
 			if blockedOnApproval(it.Status, it.BlockedReason) {
+				filtered = append(filtered, it)
+			}
+		}
+		out = filtered
+	}
+	if t.StatusFilter != "" {
+		var filtered []TaskItem
+		for _, it := range out {
+			if displayedTaskStatus(it) == t.StatusFilter {
 				filtered = append(filtered, it)
 			}
 		}
@@ -5057,7 +5151,7 @@ func (a *App) filteredTasks(t *TasksTab) []TaskItem {
 		var cmp int
 		switch sortField {
 		case "status":
-			cmp = strings.Compare(out[i].Status, out[j].Status)
+			cmp = strings.Compare(displayedTaskStatus(out[i]), displayedTaskStatus(out[j]))
 		case "agent":
 			cmp = strings.Compare(out[i].Agent, out[j].Agent)
 		case "number":
@@ -5192,7 +5286,9 @@ func (a *App) taskDetailLines(t *TasksTab) []string {
 	// lifecycle state it displaced is only visible here — show both, labelled,
 	// rather than leaving the operator to infer one from the other.
 	if d.SourceStatus != "" {
-		row("Source", taskSourceStatusBadge(*d))
+		// The panel keeps the badge's own width: settings.dashboard.columns
+		// describes the list's table, and this panel has a layout of its own.
+		row("Source", taskSourceStatusBadge(*d, statusBadgeW))
 	}
 	if d.OutstandingWorkflows > 0 {
 		row("Outstanding", fmt.Sprintf("%d workflow(s) running", d.OutstandingWorkflows))
@@ -7259,8 +7355,11 @@ func (a *App) footerKeys() []fkey {
 			if t.FilterActive {
 				return []fkey{{"type", "filter"}, {"enter", "apply"}, {"esc", "cancel"}}
 			}
+			if a.model.statusPickerActive {
+				return []fkey{{"↑/↓", "status"}, {"enter", "filter"}, {"esc", "cancel"}}
+			}
 		}
-		return []fkey{{"↑/↓", "select"}, {"enter", "workflow"}, {"/", "filter"}, {"T", "tickets-only"}, {"A", "approvals"}, {"d", "details"}, {"o", "open"}, {"p", "open PR"}, {"t", "transcript"}, {"R", "restart"}, {"W", "run wf"}, {"C", "clear"}, {"D", "delete"}, {"tab", "switch"}, {"q", "quit"}}
+		return []fkey{{"↑/↓", "select"}, {"enter", "workflow"}, {"/", "filter"}, {"F", "status"}, {"T", "tickets-only"}, {"A", "approvals"}, {"d", "details"}, {"o", "open"}, {"p", "open PR"}, {"t", "transcript"}, {"R", "restart"}, {"W", "run wf"}, {"C", "clear"}, {"D", "delete"}, {"tab", "switch"}, {"q", "quit"}}
 	case "Workflows":
 		if wt := a.model.workflowsTab; wt != nil && wt.Focus == WorkflowsViewSteps {
 			return []fkey{{"↑/↓", "step"}, {"esc/←", "back"}, {"w", "window"}, {"H", "help"}, {"tab", "next tab"}, {"q", "quit"}}
@@ -7458,6 +7557,20 @@ func padLeft(s string, width int) string {
 // rendered at full length and pushed the row's remaining columns out of
 // alignment.
 func taskStatusBadge(status string) string {
+	return taskStatusBadgeWidth(status, statusBadgeW)
+}
+
+// statusBadgeW is the width the lifecycle badge is designed for: badgeLabel picks
+// words that fit it, and the detail panel and the Agents tab — the two places
+// that show it outside the Tasks list — size their rows around it.
+const statusBadgeW = 8
+
+// taskStatusBadgeWidth is taskStatusBadge at an explicit width, for the one
+// caller that has to fill a column wider than the badge's own: the Tasks list's
+// STATUS column, whose width settings.dashboard.columns can raise. Every other
+// caller keeps statusBadgeW, so a configured column cannot change what the
+// detail panel or the Agents tab render.
+func taskStatusBadgeWidth(status string, width int) string {
 	canonical, reason := state.NormalizeWithReason(status)
 
 	style := StyleMuted
@@ -7473,7 +7586,7 @@ func taskStatusBadge(status string) string {
 		style = StyleWarning
 	}
 
-	return style.Render(pad(truncate(valueOr(badgeLabel(status, canonical, reason), "—"), 8), 8))
+	return style.Render(pad(truncate(valueOr(badgeLabel(status, canonical, reason), "—"), width), width))
 }
 
 // taskSourceStatusBadge renders the Tasks list's STATUS column, which shows the
@@ -7497,10 +7610,13 @@ func taskStatusBadge(status string) string {
 // The width is enforced by truncation, not just padding, for the same reason as
 // in taskStatusBadge and more so: this is unbounded third-party text, so an
 // unclipped "In Review by QA" would push the row's remaining columns out of
-// alignment.
-func taskSourceStatusBadge(it TaskItem) string {
+// alignment. The width is the caller's, because the only two callers want
+// different things: the list passes its configured column width, while the
+// detail panel passes the badge's own so a column setting cannot reshape a panel
+// that has a layout of its own.
+func taskSourceStatusBadge(it TaskItem, width int) string {
 	if it.SourceStatus == "" {
-		return taskStatusBadge(it.Status)
+		return taskStatusBadgeWidth(it.Status, width)
 	}
 
 	style := StyleMuted
@@ -7511,7 +7627,7 @@ func taskSourceStatusBadge(it TaskItem) string {
 		style = StyleWarning // live: still actionable in the source
 	}
 
-	return style.Render(pad(truncate(it.SourceStatus, 8), 8))
+	return style.Render(pad(truncate(it.SourceStatus, width), width))
 }
 
 // badgeLabel picks the ≤8-char word shown in a status badge.

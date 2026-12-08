@@ -376,6 +376,14 @@ settings:
   log_max_size_mb: 50
   log_max_backups: 5
   log_max_age_days: 30
+  dashboard:
+    default_view: list
+    columns:
+      number: {width: 10}     # max width; sized from the data by default
+      title:  {width: 40}     # max width; takes whatever the others leave
+      step:   {hidden: true}  # drop the STEP column
+      status: {width: 20}     # source status ("In Review", "Waiting for QA")
+      when:   {width: 11}
 ```
 
 | Field | Default | Description |
@@ -396,6 +404,7 @@ settings:
 | `log_max_backups` | 5 | Rotated files kept as `apiary.log.1` … `.N`, oldest dropped; negative keeps none |
 | `log_max_age_days` | 30 | Prune rotated backups, per-task logs (`logs/tasks/*.log`) **and** SQLite log rows (`service_logs`/`task_logs`) older than this; negative disables |
 | `dashboard.default_view` | `list` | Which Tasks view the [dashboard](dashboard.md#the-board) opens on: `list` or `board`. Overridden per invocation by `apiary dashboard --view=` |
+| `dashboard.columns` | — | Per-column layout of the dashboard's Tasks **list**, keyed by column name — `number`, `title`, `step`, `status`, `when`. Each entry takes `width` (a maximum, in characters) and/or `hidden: true`; a width of `0` or less also hides the column. Every entry is optional, so an unconfigured list keeps its built-in layout, and a name that is not a column is ignored rather than rejected — a typo costs that one entry, not the dashboard. See [Tasks list columns](dashboard.md#tasks-list-columns) |
 | `watch_config` | `true` | Poll `apiary.yaml` and apply changes that can be reloaded live — see [Hot reload](#hot-reload). Set `false` to require an explicit `apiary reload` (or a restart) |
 
 ### Log rotation
