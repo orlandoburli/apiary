@@ -235,6 +235,53 @@ func TestStatusPickerAppliesAndClears(t *testing.T) {
 	}
 }
 
+// A source whose status is literally spelled "all statuses" must stay
+// filterable. The picker's clear-the-filter row is identified by its POSITION
+// (the first one), not by its text: comparing the text would make that
+// source's status unreachable — both rows would clear the filter instead of
+// one of them selecting it.
+func TestStatusPickerClearRowIsIdentifiedByPositionNotText(t *testing.T) {
+	a := &App{model: NewModel()}
+	a.model.activeTab = 1 // Tasks
+	tab := a.model.tasksTab
+	tab.History = []TaskItem{
+		{TaskID: "1", Status: "running", SourceStatus: "all statuses"},
+		{TaskID: "2", Status: "running", SourceStatus: "open"},
+	}
+	a.noteTaskStatuses(tab.History)
+
+	a.handleKeyMsg(keyPress("F"))
+	if !a.model.statusPickerActive {
+		t.Fatal("the picker should open")
+	}
+	opts := a.model.statusPickerOpts
+	if len(opts) < 2 {
+		t.Fatalf("picker rows = %v, want the clear row plus both statuses", opts)
+	}
+	if opts[statusPickerAllIndex] != statusPickerAll {
+		t.Fatalf("row %d = %q, want the clear row %q", statusPickerAllIndex, opts[statusPickerAllIndex], statusPickerAll)
+	}
+
+	// The source's own "all statuses" sits at a later index and must be
+	// selectable as a real status.
+	idx := -1
+	for i, o := range opts {
+		if o == "all statuses" && i != statusPickerAllIndex {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		t.Fatalf("the source status %q is not offered as its own row: %v", "all statuses", opts)
+	}
+
+	a.model.statusPickerIdx = idx
+	a.handleKeyMsg(tea.KeyMsg{Type: tea.KeyEnter})
+	if got := a.model.tasksTab.StatusFilter; got != "all statuses" {
+		t.Errorf("StatusFilter = %q, want the source's own status %q", got, "all statuses")
+	}
+}
+
 // The footer is the only discoverability the list has.
 func TestFooterAdvertisesTheStatusFilter(t *testing.T) {
 	a := statusFixtureApp()

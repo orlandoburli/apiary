@@ -207,10 +207,11 @@ The list opens with the newest 100 tasks. When older ones exist, a hint appears
 under the last row; press `↓`, `PgDn` or `End` while on that row to load the
 next 100 below it. Loaded pages stay put across the periodic refresh.
 
-The `/` filter and the tickets-only (`T`) / approvals (`A`) toggles run in the
-query, not on the loaded rows: they search every task ever recorded, and the
-matches page the same way. The filter matches the title, the task id, the
-state, and the source reference (`#412`, `ERP-42`) of any binding.
+The `/` filter, the status filter (`F`), and the tickets-only (`T`) / approvals
+(`A`) toggles run in the query, not on the loaded rows: they search every task
+ever recorded, and the matches page the same way. The filter matches the title,
+the task id, the state, and the source reference (`#412`, `ERP-42`) of any
+binding. See [Filtering by status](#filtering-by-status) for the picker.
 
 ```
    #          TASK                            STEP           STATUS           WHEN
@@ -291,6 +292,35 @@ settings:
 
 With none of this set, the list keeps its built-in layout: STATUS is 16 columns (it used to be 8, which cut Jira's "In Review" to `In Revi…`), STEP is 16, WHEN is 11, and `#` sizes itself from the data.
 
+#### Filtering by status
+
+`F` (Shift+F) narrows the list to one status — a list-view key, like `/` and
+`T`. It opens a picker rather than taking a typed word, because the STATUS
+column shows the bound source item's own status — `open`, `closed`, `In Review`,
+`Waiting for QA` — and a source's vocabulary is arbitrary text: there is nothing
+to cycle through and nothing to spell. The picker offers the statuses the list
+has actually seen, sorted, each row with how many of the loaded tasks carry it.
+`↑` / `↓` select, `enter` filters, `esc` cancels. Before any task has loaded
+there is nothing to offer, and the dashboard says so instead of opening an empty
+picker.
+
+**All statuses** is the first row, so the filter is cleared from the same place
+it was set. Choosing a status never shrinks the picker: it keeps offering the
+statuses seen before, so you can switch without clearing first.
+
+The filter matches **the status the column shows** — the bound source item's own
+status when the task has one, otherwise the task's lifecycle state — which is
+also the value the list's `status` sort orders by, so what you filter on and
+what you see cannot disagree.
+
+Like the other list filters it runs in the query, so it searches every task ever
+recorded and the matches page the same way. It composes with the `/` filter and
+the `T` / `A` toggles as a strict AND: a task has to satisfy all of them. `esc`
+clears it along with the `/` filter. The box title names the filter that is on
+(`status:In Review`), so a short list never reads as an empty hive, and a list
+that matches nothing says how to get the rows back — with only the status filter
+on, `No tasks with status "In Review" — Shift+F to pick another, esc to clear`.
+
 #### Workflow monitor
 
 Pressing `Enter` on a task whose work is driven by a workflow opens the live
@@ -353,16 +383,28 @@ in the workflow monitor. Answer it there:
 | `y` / `n` | open it with approve / reject preselected |
 
 The sheet shows the question, the answers the workflow offers (not just
-yes/no), any declared fields, and a reason box:
+yes/no), any declared fields, and a reason box. The question is a **preview** —
+three lines at most, blank lines not counting — and when there is more the last
+row says how many lines were left out and points at
+`apiary approvals <request-id>` for the full text:
 
 | Key | Action |
 |---|---|
 | `↑` / `↓` | move between rows; at a section edge, into the next section |
 | `←` / `→` or `1`-`9` | choose an answer |
-| `tab` / `shift+tab` | move between Answers, Fields and Reason |
-| `enter` | on an answer: select it; on a field or the reason: submit |
-| `ctrl+s` | submit from anywhere |
+| `tab` / `shift+tab` | move between Outcomes, Fields and Reason |
+| `space` | on the answers: select the answer under the cursor |
+| `enter` | submit the answer — from the answers, from a field, or from the reason |
 | `esc` | cancel — nothing is recorded |
+
+The answers list carries two markers: `▶` is the row the cursor is on, `●` is
+the answer that will be sent. **`enter` submits the `●` answer, never the `▶`
+row**, so walking the answers down to reach the reason cannot submit a decision
+you did not make — press `space` to move the `●` first. The sheet opens with an
+answer already selected (the first one, or approve / reject for `y` / `n`), so
+`enter` answers a plain gate straight away. A required field left blank still
+blocks the submit and the sheet names it. `ctrl+s` still submits, though the
+sheet no longer advertises it.
 
 The reason is optional and is always offered. Submitted values reach the
 workflow as `${{ memory.<field> }}`, the chosen answer as

@@ -62,16 +62,40 @@ the decision sheet: the step's question, the answers it offers, any declared
 fields, and a reason box. `y` and `n` open the same sheet with an approve or
 reject answer preselected, so a reason is always available.
 
+The question is a **preview, not the whole message**: three lines at most, so
+the answers stay where you learned to look for them however long the message is.
+Blank lines do not count against those three. When there is more, the last row
+says how many lines were left out and points at `apiary approvals <request-id>`
+for the full text. On a terminal too short to hold even the preview, the preview
+is what gives way — the answers and the key hints never do.
+
 | Key | Action |
 |---|---|
 | `a` | open the decision sheet |
 | `y` / `n` | open it with approve / reject preselected |
 | `↑` / `↓` | move between rows; at a section edge, into the next section |
 | `←` / `→` or `1`-`9` | choose an answer |
-| `tab` / `shift+tab` | move between Answers, Fields and Reason |
-| `enter` | on an answer: select it; on a field or the reason: submit |
-| `ctrl+s` | submit from anywhere |
+| `tab` / `shift+tab` | move between Outcomes, Fields and Reason |
+| `space` | on the answers: select the answer under the cursor |
+| `enter` | submit the answer — from the answers, from a field, or from the reason |
 | `esc` | cancel — nothing is recorded |
+
+`enter` is one key with one meaning, and the sheet's own hints say so. The two
+markers on the answers list mean different things: `▶` is the row the cursor is
+on, `●` is the answer that will be sent. **`enter` submits the `●` answer, never
+the `▶` row** — so walking the answers down to reach the reason cannot submit a
+decision you did not make. `space` moves the `●` onto the row under the cursor;
+`←` / `→` and `1`-`9` choose an answer directly and carry the cursor with them.
+The sheet opens with an answer already selected — the first one, or approve /
+reject for `y` / `n` — so `enter` answers a plain gate without any other key.
+
+`space` is a selection gesture only on the answers list. In a text field or the
+reason it types a space; on a choice field it advances to the next option, and on
+a boolean it toggles.
+
+A required field left blank still blocks the submit: the sheet stays open and
+names the field. `ctrl+s` still submits, for anyone who learned it before the
+split, though the sheet no longer advertises it.
 
 The reason is optional. Whatever you type there is recorded with the answer and
 reaches the workflow as `${{ memory.approval_feedback }}`.
@@ -114,8 +138,8 @@ decides what runs next:
 
 In the dashboard those fields appear in the same decision sheet: `tab` moves
 to the Fields section, a choice is picked with `←`/`→` or its number, a boolean
-toggles with space, and `ctrl+s` submits. The sheet's own keys are listed under
-[Answering from the dashboard](#answering-from-the-dashboard).
+toggles with space, and `enter` submits from anywhere. The sheet's own keys are
+listed under [Answering from the dashboard](#answering-from-the-dashboard).
 
 From the CLI, fields are prompted for on a terminal and passed as flags off one:
 

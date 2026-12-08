@@ -24,7 +24,18 @@ import (
 // statusPickerAll is the picker's clear-the-filter row. It is not a status, so
 // it can never collide with one: a source that genuinely calls a state "all
 // statuses" would be shown verbatim and remain filterable.
+//
+// The collision is avoided by POSITION, not by the text: the clear row is
+// always the first one (index 0), so a source status that happens to be
+// spelled "all statuses" sits at a later index and is selected by its index
+// rather than by its string. Comparing the string instead would make that
+// source's status unreachable — picking either of the two rows would clear
+// the filter.
 const statusPickerAll = "all statuses"
+
+// statusPickerAllIndex is the row that clears the filter. It is a position,
+// not a label: see statusPickerAll.
+const statusPickerAllIndex = 0
 
 // openStatusPicker shows the picker over the statuses the list has seen, and
 // reports whether it opened. With nothing loaded yet there is nothing to choose,
@@ -79,10 +90,14 @@ func (a *App) handleStatusPickerKey(key string) (tea.Model, tea.Cmd) {
 	case "end", "G":
 		a.model.statusPickerIdx = len(opts) - 1
 	case "enter":
+		// The clear row is identified by its position, not by its text: a
+		// source status spelled "all statuses" must stay filterable, so the
+		// row that clears the filter is the first one and nothing else.
+		isAll := a.model.statusPickerIdx == statusPickerAllIndex
 		chosen := opts[a.model.statusPickerIdx]
 		a.closeStatusPicker()
 		if t := a.model.tasksTab; t != nil {
-			if chosen == statusPickerAll {
+			if isAll {
 				chosen = ""
 			}
 			if chosen == t.StatusFilter {
@@ -174,7 +189,11 @@ func (a *App) renderStatusPicker(view string) string {
 		// A status with no loaded row is still offered — it is in the table, the
 		// current filter just is not showing it — so it gets no count rather
 		// than a zero that reads as "none exist".
-		if n := counts[label]; label != statusPickerAll && n > 0 {
+		//
+		// The clear row is recognised by position (see statusPickerAll): a
+		// source status spelled "all statuses" is a real status and gets its
+		// count like any other.
+		if n := counts[label]; i != statusPickerAllIndex && n > 0 {
 			label = fmt.Sprintf("%s  %d", label, n)
 		}
 		line := "  " + label
