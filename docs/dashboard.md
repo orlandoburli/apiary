@@ -215,9 +215,9 @@ binding. See [Filtering by status](#filtering-by-status) for the picker.
 
 ```
    #          TASK                            STEP           STATUS           WHEN
- ▶  #412       Fix approval gate re-entry      review 3/5     running          4m ago
-    #401       Port pgsink to new columns      check-ci 4/6   blocked          1h ago
-    #396       Decompose the spec              ⑂ 3 steps      running          8m ago
+ ▶  #412       Fix approval gate re-entry      review 3/5     open             4m ago
+    #401       Port pgsink to new columns      check-ci 4/6   In Review        1h ago
+    #396       Decompose the spec              ⑂ 3 steps      closed           8m ago
 ```
 
 The **STEP** column answers "where has it got to": the step now executing and
@@ -225,10 +225,50 @@ its position in the workflow. A task running more than one workflow instance at
 once — `parallel`, `for_each`, or spawned children — shows `⑂ 3 steps` rather
 than picking one of them to display.
 
+The **STATUS** column shows the **bound source item's own status** — a GitHub
+issue's `open` / `closed`, a Jira issue's status name — because that is what
+answers "is this still live work". A task with no source behind it shows its
+lifecycle state instead (`running`, `blocked`, `done`).
+
 There used to be an AGENT column here. An agent is a property of a *step*, not
 of a task, so for a task whose steps used three different agents it showed one
 arbitrary agent of the three. The agent is still shown per step in **Details**
 and in the workflow monitor, where it is accurate.
+
+#### Sorting the list
+
+The list is ordered one way at a time, and the box title names the order that is
+in force (`sort:status↑`).
+
+| Key | Action |
+|---|---|
+| `s` | flip the current order (ascending ⇄ descending) |
+| `S` | move to the next field, wrapping round |
+
+`s` from the default order goes straight to **status**, ascending; `S` walks
+the fields in the same order:
+
+| Field | Sorts by |
+|---|---|
+| `status` | **the status the STATUS column shows** |
+| `step` | the step the STEP column shows |
+| `number` | the task's source reference (`#412`, `ERP-42`) |
+| `title` | the task title |
+| `updated` | when the task last changed |
+| `time` | when the task started — newest first (the default) |
+
+**`status` sorts on what the column shows**: the bound source item's own status
+(`open`, `closed`, `In Review`), or the task's lifecycle state when it has
+none. It used to sort on the lifecycle state alone, so the list was ordered by
+one thing and displayed another. The same value is what the
+[status filter](#filtering-by-status) matches on, so what you sort by, what
+you filter by and what you see cannot disagree.
+
+`step` sorts on the step the task is on. It was called `agent` before the STEP
+column replaced the AGENT one, and it is worth knowing why it changed: sorting
+by the agent sorted by **nothing**, because a list row carries no agent — every
+comparison was between two empty strings and the order never moved, while the
+title said it had.
 
 From the list you can drill into the selected task:
 

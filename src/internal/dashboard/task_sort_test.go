@@ -183,6 +183,75 @@ func TestFilteredTasksSortByDisplayedStatusIsStableOnTies(t *testing.T) {
 // displayed status — the cycle is how an operator reaches the sort at all, so a
 // cycle that landed on a differently-behaving field would be the same bug under
 // another name.
+// The STEP column replaced the AGENT column, and the sort field followed it.
+// Sorting by the old field sorted by nothing: a list row carries no agent, so
+// every comparison was between two empty strings and the order never changed
+// while the box title claimed it did.
+func TestFilteredTasksSortsByStep(t *testing.T) {
+	a := &App{model: NewModel()}
+	a.model.activeTab = 1 // Tasks
+	tab := a.model.tasksTab
+	tab.History = []TaskItem{
+		{TaskID: "1", Title: "Zebra", Status: "running", StepID: "review"},
+		{TaskID: "2", Title: "Apple", Status: "running", StepID: "build"},
+		{TaskID: "3", Title: "Mango", Status: "running", StepID: "deploy"},
+	}
+	tab.SortField = "step"
+	tab.SortAsc = true
+
+	var order []string
+	for _, it := range a.filteredTasks(tab) {
+		order = append(order, it.StepID)
+	}
+	if !reflect.DeepEqual(order, []string{"build", "deploy", "review"}) {
+		t.Fatalf("sorted by %v, want the steps the column shows", order)
+	}
+
+	// The old field name still sorts the same way, so a list sorted before the
+	// rename is not stranded on a sort that does nothing.
+	tab.SortField = "agent"
+	order = nil
+	for _, it := range a.filteredTasks(tab) {
+		order = append(order, it.StepID)
+	}
+	if !reflect.DeepEqual(order, []string{"build", "deploy", "review"}) {
+		t.Fatalf("the old field name sorted by %v, want the same order", order)
+	}
+}
+
+// The sort keys are only usable if the cycle names them what they sort by.
+func TestSortKeyCycleStepsThroughStep(t *testing.T) {
+	a := &App{model: NewModel()}
+	a.model.activeTab = 1 // Tasks
+	tab := a.model.tasksTab
+
+	a.handleKeyMsg(keyPress("S")) // status
+	a.handleKeyMsg(keyPress("S")) // step
+	if tab.SortField != "step" {
+		t.Fatalf("the cycle landed on %q, want step", tab.SortField)
+	}
+}
+
+// The footer is the only discoverability the list has.
+func TestFooterAdvertisesTheSortKeys(t *testing.T) {
+	a := &App{model: NewModel()}
+	a.model.activeTab = 1 // Tasks
+	a.model.tasksTab.View = TaskViewList
+
+	var foundS, foundSShift bool
+	for _, f := range a.footerKeys() {
+		if f.k == "s" {
+			foundS = true
+		}
+		if f.k == "S" {
+			foundSShift = true
+		}
+	}
+	if !foundS || !foundSShift {
+		t.Fatalf("the footer does not advertise the sort keys: %+v", a.footerKeys())
+	}
+}
+
 func TestSortKeyCycleLandsOnDisplayedStatus(t *testing.T) {
 	a := &App{model: NewModel()}
 	a.model.activeTab = 1 // Tasks

@@ -1126,9 +1126,14 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				t.SortField = "status"
 				t.SortAsc = true
 			case "status":
-				t.SortField = "agent"
+				t.SortField = "step"
 				t.SortAsc = true
 			case "agent":
+				// A list loaded before the field was renamed still carries the
+				// old name; step it forward rather than stranding the sort.
+				t.SortField = "step"
+				t.SortAsc = true
+			case "step":
 				t.SortField = "number"
 				t.SortAsc = true
 			case "number":
@@ -5152,8 +5157,14 @@ func (a *App) filteredTasks(t *TasksTab) []TaskItem {
 		switch sortField {
 		case "status":
 			cmp = strings.Compare(displayedTaskStatus(out[i]), displayedTaskStatus(out[j]))
-		case "agent":
-			cmp = strings.Compare(out[i].Agent, out[j].Agent)
+		case "step", "agent":
+			// The STEP column replaced the AGENT column, and it is the step this
+			// task is on that the column shows. Sorting by it.Agent instead —
+			// what this field was called when the column was the agent's — sorted
+			// by nothing at all: a list row carries no agent, so every
+			// comparison was between two empty strings and the order never
+			// changed while the title claimed it did.
+			cmp = strings.Compare(out[i].StepID, out[j].StepID)
 		case "number":
 			cmp = strings.Compare(out[i].Number, out[j].Number)
 		case "title":
@@ -7359,7 +7370,7 @@ func (a *App) footerKeys() []fkey {
 				return []fkey{{"↑/↓", "status"}, {"enter", "filter"}, {"esc", "cancel"}}
 			}
 		}
-		return []fkey{{"↑/↓", "select"}, {"enter", "workflow"}, {"/", "filter"}, {"F", "status"}, {"T", "tickets-only"}, {"A", "approvals"}, {"d", "details"}, {"o", "open"}, {"p", "open PR"}, {"t", "transcript"}, {"R", "restart"}, {"W", "run wf"}, {"C", "clear"}, {"D", "delete"}, {"tab", "switch"}, {"q", "quit"}}
+		return []fkey{{"↑/↓", "select"}, {"enter", "workflow"}, {"/", "filter"}, {"F", "status"}, {"T", "tickets-only"}, {"A", "approvals"}, {"s", "sort"}, {"S", "sort by"}, {"d", "details"}, {"o", "open"}, {"p", "open PR"}, {"t", "transcript"}, {"R", "restart"}, {"W", "run wf"}, {"C", "clear"}, {"D", "delete"}, {"tab", "switch"}, {"q", "quit"}}
 	case "Workflows":
 		if wt := a.model.workflowsTab; wt != nil && wt.Focus == WorkflowsViewSteps {
 			return []fkey{{"↑/↓", "step"}, {"esc/←", "back"}, {"w", "window"}, {"H", "help"}, {"tab", "next tab"}, {"q", "quit"}}

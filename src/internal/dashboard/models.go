@@ -335,10 +335,13 @@ type TasksTab struct {
 	ScrollOffset int    // first visible row index
 	FilterText   string // current filter query
 	FilterActive bool   // true while typing a filter
-	// SortField is "time" (default), "status", "agent", "number", "title" or
+	// SortField is "time" (default), "status", "step", "number", "title" or
 	// "updated". "status" sorts on the value the STATUS column shows — the
 	// source item's own status, or the lifecycle state when there is none — not
 	// on the lifecycle state alone, so the ordering matches the column.
+	// "step" sorts on the step the STEP column shows; the older name for it
+	// ("agent", from when the column named the agent) is still accepted and
+	// sorts the same way.
 	SortField string
 	SortAsc   bool
 
