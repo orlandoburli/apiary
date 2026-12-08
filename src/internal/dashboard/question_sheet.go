@@ -92,7 +92,7 @@ func liveQuestions(qs []db.AgentQuestion, now time.Time) []db.AgentQuestion {
 // progress; the footer badge is the alternative while this is true.
 func (a *App) overlayOwnsKeys() bool {
 	if a.model.approvalActive || a.model.pickerActive || a.model.confirmAction != "" ||
-		a.model.questionActive || a.model.metricsHelpActive {
+		a.model.questionActive || a.model.metricsHelpActive || a.model.statusPickerActive {
 		return true
 	}
 	return a.model.tasksTab != nil && a.model.tasksTab.FilterActive

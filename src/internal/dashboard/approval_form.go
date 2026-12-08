@@ -248,10 +248,17 @@ func (a *App) approvalCapturesText() bool {
 // handleApprovalFormKey owns every key while the sheet is open.
 //
 // The outcome radio, the typed fields, and the reason all take printable
-// characters, so the decision keys cannot be letters: ctrl+s submits from
-// anywhere, esc cancels. Enter selects the outcome under the cursor (a radio
-// group is a choice, not a commit) and submits from every other row — the footer
-// says so, since the same key meaning two things needs stating.
+// characters, so the decision keys cannot be letters. Enter submits from
+// anywhere — one key, one meaning, so the footer can state it in a few words —
+// and esc cancels. Choosing an outcome is space (plus 1-9 and ←/→, which select
+// directly): a radio group is a choice, not a commit, so the row under the
+// cursor must still be selectable without answering the gate.
+//
+// Enter always sends the ● selection, never the ▶ row under the cursor. That is
+// what keeps the one-key submit safe: an operator walking the outcomes to reach
+// the reason moves the cursor over rows they have not chosen, and submitting the
+// row they happened to stop on would answer the gate with a decision they never
+// made. Nothing is submitted that was not selected first.
 func (a *App) handleApprovalFormKey(key string) (tea.Model, tea.Cmd) {
 	req := a.model.approvalReq
 	if req == nil {
@@ -302,20 +309,16 @@ func (a *App) handleApprovalFormKey(key string) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 
-	case "enter", " ":
+	case " ":
 		if a.model.approvalFocus == approvalFocusOutcome {
 			// Confirming a radio row must not answer the gate: the operator is
 			// one keystroke from deciding and needs to reach the reason first.
 			a.model.approvalOutcome = a.model.approvalCursor
 			return a, nil
 		}
-		if key == " " && a.model.approvalFocus == approvalFocusReason {
-			a.editApprovalReason(key)
-			return a, nil
-		}
-		if key == "enter" {
-			return a.submitApproval()
-		}
+
+	case "enter":
+		return a.submitApproval()
 	}
 
 	switch a.model.approvalFocus {
@@ -611,8 +614,9 @@ func (a *App) collectApprovalValues(fields []approvalField) (map[string]any, err
 // renderApprovalForm overlays the sheet on the current view, mirroring the
 // workflow picker's dialog treatment.
 //
-// The message is the only flexible section: everything below it is how the gate
-// gets answered, so the message is what gets cut when the terminal is short.
+// The message is the only section that gives ground: everything below it is how
+// the gate gets answered, so the message is capped to a preview (see
+// approvalMessagePreviewLines) and loses rows first when the terminal is short.
 func (a *App) renderApprovalForm(view string) string {
 	req := a.model.approvalReq
 	if req == nil {
@@ -714,7 +718,7 @@ func approvalContextLine(req *db.ApprovalRequest) string {
 }
 
 // renderApprovalOutcome draws one radio row. ▶ is where the cursor is, ● is what
-// will be submitted; they differ until the operator confirms a row with enter.
+// will be submitted; they differ until the operator selects a row with space.
 func (a *App) renderApprovalOutcome(o db.ApprovalOutcome, idx int) string {
 	cursor := "  "
 	if a.model.approvalFocus == approvalFocusOutcome && idx == a.model.approvalCursor {
@@ -747,15 +751,15 @@ func (a *App) renderApprovalReason() string {
 	return text
 }
 
-// approvalKeyHints states the new key map, including the one key with two
-// meanings: enter confirms a radio row but submits from a field or the reason.
+// approvalKeyHints states the key map. Every key has exactly one meaning, which
+// is what lets this stay two short lines: enter pushes the answer from anywhere,
+// and choosing an outcome is space or a digit.
 func approvalKeyHints() string {
 	key := StyleFooterKey.Render
 	dim := StyleFooterDim.Render
-	return dim("↑↓ move · tab section · 1-9 pick · ←→ outcome") + "\n" +
-		dim("⏎ on an outcome: select only") + "\n" +
-		key("⏎") + dim(" on a field or the reason: submit · ") +
-		key("^s") + dim(" submit · ") +
+	return dim("↑↓ move · tab section · 1-9 / ←→ pick an outcome") + "\n" +
+		key("space") + dim(" select the row under the cursor · ") +
+		key("⏎") + dim(" submit · ") +
 		key("esc") + dim(" cancel")
 }
 
@@ -832,27 +836,58 @@ func markdownLines(src string, width int) []string {
 	return clampToWidth(strings.Split(strings.Trim(rendered, "\n"), "\n"), width)
 }
 
-// approvalMessageLines returns the rendered message trimmed to what the terminal
-// can show: a long message must not push the outcomes, fields and key hints off
-// the screen, since those are how the gate gets answered. What does not fit is
-// replaced by a count, and the full text stays available in
-// `apiary approvals <request-id>`.
+// approvalMessagePreviewLines bounds the request's message in the sheet.
+//
+// The message is prose an agent wrote to justify a decision; the decision is the
+// outcomes and fields below it. Rendering as much of it as the terminal happened
+// to allow made the sheet a wall of text that pushed the part that answers the
+// gate off the screen, and the operator still had to read all of it to find the
+// one line that mattered. A fixed preview keeps the sheet the same shape for
+// every request — the answers stay where the operator learned to look for them —
+// and the full text is one command away, which the sheet says.
+//
+// Three is deliberately small: enough to recognise the ask, never enough to
+// bury the outcomes.
+const approvalMessagePreviewLines = 3
+
+// approvalMessageLines returns the rendered message trimmed to the preview.
+//
+// budget is still honoured as a ceiling, for a terminal too short to hold even
+// the preview: the outcomes, fields and key hints are how the gate gets
+// answered, so they outrank the message when the two cannot both fit.
 func (a *App) approvalMessageLines(budget int) []string {
 	lines := a.model.approvalMsg
 	if len(lines) == 0 {
 		return nil
 	}
-	if a.model.height <= 0 || len(lines) <= budget {
-		return lines
+	keep := approvalMessagePreviewLines
+	if budget < keep {
+		keep = budget
 	}
-	if budget < 1 {
+	if keep < 1 {
 		return nil
 	}
-	kept := append([]string{}, lines[:budget-1]...)
+
+	// Blank lines are layout, not content: a preview that spends a third of its
+	// budget on the gap under a heading says nothing at all.
+	content := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		if strings.TrimSpace(ansi.Strip(ln)) == "" {
+			continue
+		}
+		content = append(content, ln)
+	}
+	if len(content) <= keep {
+		return content
+	}
+
+	// The last row is the pointer rather than one more line of prose: the
+	// operator has to know the text continues, and where to read it in full.
 	id := "<request-id>"
 	if a.model.approvalReq != nil {
 		id = a.model.approvalReq.ID
 	}
-	return append(kept, StyleFooterDim.Render(fmt.Sprintf(
-		"… %d more lines — apiary approvals %s", len(lines)-(budget-1), id)))
+	shown := keep - 1
+	return append(content[:shown:shown], StyleFooterDim.Render(fmt.Sprintf(
+		"… %d more lines — apiary approvals %s", len(content)-shown, id)))
 }

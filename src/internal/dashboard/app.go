@@ -429,6 +429,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			t.ListWindow = msg.limit
 			t.ListOldestAt, t.ListOldestID = msg.oldestAt, msg.oldestID
 			t.ListHasMore = msg.hasMore
+			a.noteTaskStatuses(msg.items)
 			if t.SelectedIdx >= len(msg.items) {
 				t.SelectedIdx = 0
 			}
@@ -447,6 +448,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				t.History = append(t.History, msg.items...)
 				t.ListWindow = len(t.History)
 				t.ListOldestAt, t.ListOldestID = msg.oldestAt, msg.oldestID
+				a.noteTaskStatuses(msg.items)
 			}
 		}
 
@@ -834,6 +836,12 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.handleWorkflowPickerKey(key)
 	}
 
+	// So does the status filter picker: its rows are chosen with the same
+	// navigation keys that move the task cursor underneath it.
+	if a.model.statusPickerActive {
+		return a.handleStatusPickerKey(key)
+	}
+
 	// So does the approval form — its text fields consume printable keys, so no
 	// global shortcut may fire underneath it. Both guards sit above the global
 	// single-letter bindings: below them, typing a note into a field ran q (quit
@@ -1079,6 +1087,16 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			t.SelectedIdx = 0
 			return a, a.resetTaskList(t)
 		}
+	case "F":
+		// Choose the status to filter the list by. A picker rather than a typed
+		// filter because the column shows a source's own vocabulary — "In
+		// Review", "open" — which an operator cannot be expected to spell, and
+		// because only the statuses actually present are worth offering.
+		if a.model.ActiveTab() == "Tasks" && a.model.tasksTab != nil && a.model.tasksTab.View == TaskViewList {
+			if !a.openStatusPicker() {
+				return a, noticeCmd("No statuses to filter by yet — no tasks loaded", false)
+			}
+		}
 	case "r":
 		a.model.loading = true
 		return a, a.fetchActiveTab()
@@ -1125,9 +1143,14 @@ func (a *App) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case "esc":
-		// Clear a confirmed filter (typing-mode esc is handled up top).
-		if t := a.model.tasksTab; a.model.ActiveTab() == "Tasks" && t != nil && t.FilterText != "" {
+		// Clear a confirmed filter (typing-mode esc is handled up top). The
+		// status filter is cleared with the text one: both narrow the same list,
+		// and an operator who wants the list back should not have to work out
+		// which of them is hiding their rows.
+		if t := a.model.tasksTab; a.model.ActiveTab() == "Tasks" && t != nil &&
+			(t.FilterText != "" || t.StatusFilter != "") {
 			t.FilterText = ""
+			t.StatusFilter = ""
 			t.SelectedIdx = 0
 			return a, a.resetTaskList(t)
 		}
@@ -3214,7 +3237,7 @@ type taskListFilter struct {
 // key returns a string that changes whenever the filter would change the
 // result set.
 func (f taskListFilter) key() string {
-	return fmt.Sprintf("%q|%t|%t|%q", f.Text, f.ApprovalsOnly, f.TicketsOnly, f.NonTicketSources)
+	return fmt.Sprintf("%q|%t|%t|%q|%q", f.Text, f.ApprovalsOnly, f.TicketsOnly, f.NonTicketSources, f.Status)
 }
 
 // taskListFilter builds the query filter for the tab's current text filter and
@@ -3230,6 +3253,7 @@ func (a *App) taskListFilter(t *TasksTab) taskListFilter {
 	f.Text = t.FilterText
 	f.ApprovalsOnly = t.ApprovalsOnly
 	f.TicketsOnly = t.TicketsOnly
+	f.Status = t.StatusFilter
 	if t.TicketsOnly && a.cfg != nil {
 		// Mirror isTicketSource: a source the config does not know counts as a
 		// ticket, so the exclusion list is the sources it knows are not.
@@ -4219,6 +4243,9 @@ func (a *App) View() string {
 	if a.model.pickerActive {
 		view = a.renderWorkflowPicker(view)
 	}
+	if a.model.statusPickerActive {
+		view = a.renderStatusPicker(view)
+	}
 	if a.model.approvalActive {
 		view = a.renderApprovalForm(view)
 	}
@@ -4777,11 +4804,11 @@ func (a *App) renderTasksTab(height int) string {
 
 // approvalsEmptyMessage explains why the approvals-only view (Shift+A) has
 // nothing to show. "Nothing is waiting on approval right now" is only true
-// when that is actually the case — TicketsOnly (Shift+T) and the text filter
-// both compose with ApprovalsOnly as a strict AND in filteredTasks, so a
-// leftover toggle from earlier in the session can hide a real pending
-// approval while this view claims there is none. That is the one thing this
-// view exists to never do (#476), so when the unfiltered history has
+// when that is actually the case — TicketsOnly (Shift+T), the status filter
+// (Shift+F) and the text filter all compose with ApprovalsOnly as a strict AND
+// in filteredTasks, so a leftover filter from earlier in the session can hide a
+// real pending approval while this view claims there is none. That is the one
+// thing this view exists to never do (#476), so when the unfiltered history has
 // approval-waiting tasks that some other active filter is hiding, say so
 // instead.
 func (a *App) approvalsEmptyMessage(t *TasksTab) string {
@@ -4798,18 +4825,25 @@ func (a *App) approvalsEmptyMessage(t *TasksTab) string {
 	if waiting == 1 {
 		plural = ""
 	}
-	switch {
-	case t.TicketsOnly && t.FilterText != "":
-		return fmt.Sprintf("%d task%s waiting on approval, hidden by tickets-only and the filter — Shift+T and esc to show them", waiting, plural)
-	case t.TicketsOnly:
-		return fmt.Sprintf("%d task%s waiting on approval, hidden by tickets-only — Shift+T to include routine/plugin-sourced runs", waiting, plural)
-	case t.FilterText != "":
-		return fmt.Sprintf("%d task%s waiting on approval, hidden by the filter — esc to clear it", waiting, plural)
-	default:
+	// Name every filter that is on, so one press clears each of them; the
+	// operator cannot see the rows, so they cannot work out which filter it is.
+	var hiding []string
+	if t.TicketsOnly {
+		hiding = append(hiding, "tickets-only (Shift+T)")
+	}
+	if t.StatusFilter != "" {
+		hiding = append(hiding, fmt.Sprintf("status %q (Shift+F)", t.StatusFilter))
+	}
+	if t.FilterText != "" {
+		hiding = append(hiding, "the filter (esc)")
+	}
+	if len(hiding) == 0 {
 		// Every other active filter was ruled out above, so filteredTasks and
 		// this count should agree — fall back rather than assert a mismatch.
 		return "Nothing is waiting on approval right now"
 	}
+	return fmt.Sprintf("%d task%s waiting on approval, hidden by %s",
+		waiting, plural, strings.Join(hiding, " and "))
 }
 
 func (a *App) renderTaskList(t *TasksTab, height int) string {
@@ -4820,6 +4854,8 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 			msg = a.approvalsEmptyMessage(t)
 		} else if t.FilterText != "" {
 			msg = "No tasks match filter"
+		} else if t.StatusFilter != "" {
+			msg = fmt.Sprintf("No tasks with status %q — Shift+F to pick another, esc to clear", t.StatusFilter)
 		} else if t.TicketsOnly {
 			msg = "No ticket-bound tasks (Shift+T to show routine/plugin-sourced runs too)"
 		}
@@ -4829,6 +4865,9 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 		}
 		if t.ApprovalsOnly {
 			title += " [⏸ approvals]"
+		}
+		if t.StatusFilter != "" {
+			title += " [status:" + t.StatusFilter + "]"
 		}
 		if t.FilterActive {
 			title += " [/" + t.FilterText + "▌]"
@@ -4853,6 +4892,9 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 	}
 	if t.ApprovalsOnly {
 		parts = append(parts, "⏸ approvals")
+	}
+	if t.StatusFilter != "" {
+		parts = append(parts, "status:"+t.StatusFilter)
 	}
 	if t.FilterActive {
 		parts = append(parts, "/"+t.FilterText+"▌")
@@ -5032,8 +5074,31 @@ func (a *App) hasTicket(it TaskItem) bool {
 	return false
 }
 
+// displayedTaskStatus is the value the Tasks list's STATUS column shows for a
+// row: the bound source item's own status, or the task's lifecycle state when
+// it has none.
+//
+// It is deliberately the same precedence taskSourceStatusBadge renders with, and
+// it is what both the "status" sort and the status filter key on. Sorting or
+// filtering on the lifecycle state alone made the list order and narrow by one
+// thing while the column showed another — the column says "open", the sort says
+// "running" — which is worse than having no sort at all, because the operator
+// cannot tell which one the list is telling the truth about.
+//
+// The fallback is the stored lifecycle state rather than the badge's short label
+// (which renames a blocked state to its reason): the status filter has to express
+// the same predicate in SQL over internal_tasks.state, and a render-time renaming
+// has no counterpart there. For every state the current build writes the two are
+// the same string, so the column and this key agree.
+func displayedTaskStatus(it TaskItem) string {
+	if it.SourceStatus == "" {
+		return it.Status
+	}
+	return it.SourceStatus
+}
+
 // filteredTasks returns the task list after applying the tickets-only toggle,
-// the text filter, and sort.
+// the status filter, the text filter, and sort.
 func (a *App) filteredTasks(t *TasksTab) []TaskItem {
 	out := t.History
 	if t.TicketsOnly {
@@ -5049,6 +5114,15 @@ func (a *App) filteredTasks(t *TasksTab) []TaskItem {
 		var filtered []TaskItem
 		for _, it := range out {
 			if blockedOnApproval(it.Status, it.BlockedReason) {
+				filtered = append(filtered, it)
+			}
+		}
+		out = filtered
+	}
+	if t.StatusFilter != "" {
+		var filtered []TaskItem
+		for _, it := range out {
+			if displayedTaskStatus(it) == t.StatusFilter {
 				filtered = append(filtered, it)
 			}
 		}
@@ -5077,7 +5151,7 @@ func (a *App) filteredTasks(t *TasksTab) []TaskItem {
 		var cmp int
 		switch sortField {
 		case "status":
-			cmp = strings.Compare(out[i].Status, out[j].Status)
+			cmp = strings.Compare(displayedTaskStatus(out[i]), displayedTaskStatus(out[j]))
 		case "agent":
 			cmp = strings.Compare(out[i].Agent, out[j].Agent)
 		case "number":
@@ -7281,8 +7355,11 @@ func (a *App) footerKeys() []fkey {
 			if t.FilterActive {
 				return []fkey{{"type", "filter"}, {"enter", "apply"}, {"esc", "cancel"}}
 			}
+			if a.model.statusPickerActive {
+				return []fkey{{"↑/↓", "status"}, {"enter", "filter"}, {"esc", "cancel"}}
+			}
 		}
-		return []fkey{{"↑/↓", "select"}, {"enter", "workflow"}, {"/", "filter"}, {"T", "tickets-only"}, {"A", "approvals"}, {"d", "details"}, {"o", "open"}, {"p", "open PR"}, {"t", "transcript"}, {"R", "restart"}, {"W", "run wf"}, {"C", "clear"}, {"D", "delete"}, {"tab", "switch"}, {"q", "quit"}}
+		return []fkey{{"↑/↓", "select"}, {"enter", "workflow"}, {"/", "filter"}, {"F", "status"}, {"T", "tickets-only"}, {"A", "approvals"}, {"d", "details"}, {"o", "open"}, {"p", "open PR"}, {"t", "transcript"}, {"R", "restart"}, {"W", "run wf"}, {"C", "clear"}, {"D", "delete"}, {"tab", "switch"}, {"q", "quit"}}
 	case "Workflows":
 		if wt := a.model.workflowsTab; wt != nil && wt.Focus == WorkflowsViewSteps {
 			return []fkey{{"↑/↓", "step"}, {"esc/←", "back"}, {"w", "window"}, {"H", "help"}, {"tab", "next tab"}, {"q", "quit"}}
