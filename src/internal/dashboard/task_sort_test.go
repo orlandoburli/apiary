@@ -132,7 +132,7 @@ func TestDisplayedTaskStatusMatchesTheBadgePrecedence(t *testing.T) {
 		// The badge must have made the same choice: a source status takes the
 		// column (truncated to its width, so only its leading characters are
 		// checked), and its absence leaves the lifecycle badge there.
-		badge := strings.TrimSpace(stripANSI(taskSourceStatusBadge(tc.it)))
+		badge := strings.TrimSpace(stripANSI(taskSourceStatusBadge(tc.it, statusBadgeW)))
 		if tc.it.SourceStatus != "" {
 			head := string([]rune(tc.it.SourceStatus)[:4])
 			if !strings.HasPrefix(badge, head) {
