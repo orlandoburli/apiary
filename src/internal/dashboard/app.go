@@ -4838,36 +4838,10 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 		return a.box(title, StyleMuted.Render(msg)+"\n", height)
 	}
 
-	const (
-		cursorW  = 2
-		baseNumW = 10
-		maxNumW  = 40 // cap so one long reference can't collapse TASK to its floor
-		agentW   = 16 // width of the progress column (formerly AGENT)
-		statusW  = 8
-		whenW    = 11
-	)
-	// The # column used to be a fixed 10 chars, truncated from the tail. That
-	// is fine for short references ("#412", "ERP-42") but a routine occurrence
-	// id ("<routine>@<RFC3339 instant>", issue #472) is 29+ chars, and its
-	// distinguishing part — the timestamp — is exactly what a tail-truncated
-	// column cuts off. Size the column to the widest reference actually on
-	// screen; the room comes out of TASK below, which already has its own
-	// floor and is the more compressible of the two (a truncated title is
-	// still readable; a routine reference missing its occurrence is not).
-	numW := baseNumW
-	for _, it := range items {
-		if n := len([]rune(valueOr(it.Number, "—"))); n > numW {
-			numW = n
-		}
-	}
-	if numW > maxNumW {
-		numW = maxNumW
-	}
-	inner := a.model.width - 2
-	titleW := inner - cursorW - numW - agentW - statusW - whenW - 5
-	if titleW < 10 {
-		titleW = 10
-	}
+	// The layout comes from the built-in widths plus settings.dashboard.columns;
+	// see taskColumnWidths. A column the operator hid is absent from both the
+	// header and every row, and the space it would have taken goes to TASK.
+	cols := a.taskColumnWidths(items)
 
 	var b strings.Builder
 
@@ -4896,8 +4870,23 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 		title += " [" + strings.Join(parts, " ") + "]"
 	}
 
-	header := pad("", cursorW) + " " + pad("#", numW) + " " + pad("TASK", titleW) + " " + pad("STEP", agentW) + " " + pad("STATUS", statusW) + " " + "WHEN"
-	b.WriteString(StyleTableHeader.Render(header) + "\n")
+	headerCells := []string{pad("", taskCursorW)}
+	if cols.number > 0 {
+		headerCells = append(headerCells, pad("#", cols.number))
+	}
+	if cols.title > 0 {
+		headerCells = append(headerCells, pad("TASK", cols.title))
+	}
+	if cols.step > 0 {
+		headerCells = append(headerCells, pad("STEP", cols.step))
+	}
+	if cols.status > 0 {
+		headerCells = append(headerCells, pad("STATUS", cols.status))
+	}
+	if cols.when > 0 {
+		headerCells = append(headerCells, "WHEN")
+	}
+	b.WriteString(StyleTableHeader.Render(strings.Join(headerCells, " ")) + "\n")
 
 	rowsAvail := height - 3 // borders + header
 	if rowsAvail < 1 {
@@ -4921,27 +4910,58 @@ func (a *App) renderTaskList(t *TasksTab, height int) string {
 		it := items[i]
 		selected := i == t.SelectedIdx
 		cursor := "  "
-		num := pad(format.TruncateMiddle(valueOr(it.Number, "—"), numW), numW)
-		titleText := pad(truncate(valueOr(it.Title, it.TaskID), titleW), titleW)
-		// The agent column used to live here. An agent is a property of a step,
-		// not of a task, so for a task running several steps it showed one
-		// arbitrary agent of many; the step it is on is both true and more
-		// useful. The agent is still on the detail view, where it is accurate.
-		agent := progressCell(taskProgressOf(it), agentW)
-		status := taskSourceStatusBadge(it)
-		when := taskWhen(it)
 		if selected {
 			cursor = StyleFocusedArrow.Render("▶") + " "
-			num = StyleSelectedRow.Render(num)
-			titleText = StyleSelectedRow.Render(titleText)
-			agent = StyleSelectedRow.Render(agent)
-			status = StyleSelectedRow.Render(status)
-			when = StyleSelectedRow.Render(when)
-		} else {
-			num = StyleAccent.Render(num)
-			when = StyleMuted.Render(when)
 		}
-		b.WriteString(cursor + " " + num + " " + titleText + " " + agent + " " + status + " " + when + "\n")
+		cells := []string{cursor}
+		if cols.number > 0 {
+			num := pad(format.TruncateMiddle(valueOr(it.Number, "—"), cols.number), cols.number)
+			if selected {
+				num = StyleSelectedRow.Render(num)
+			} else {
+				num = StyleAccent.Render(num)
+			}
+			cells = append(cells, num)
+		}
+		if cols.title > 0 {
+			titleText := pad(truncate(valueOr(it.Title, it.TaskID), cols.title), cols.title)
+			if selected {
+				titleText = StyleSelectedRow.Render(titleText)
+			}
+			cells = append(cells, titleText)
+		}
+		if cols.step > 0 {
+			// The agent column used to live here. An agent is a property of a
+			// step, not of a task, so for a task running several steps it showed
+			// one arbitrary agent of many; the step it is on is both true and
+			// more useful. The agent is still on the detail view, where it is
+			// accurate.
+			agent := progressCell(taskProgressOf(it), cols.step)
+			if selected {
+				agent = StyleSelectedRow.Render(agent)
+			}
+			cells = append(cells, agent)
+		}
+		if cols.status > 0 {
+			status := taskSourceStatusBadge(it, cols.status)
+			if selected {
+				status = StyleSelectedRow.Render(status)
+			}
+			cells = append(cells, status)
+		}
+		if cols.when > 0 {
+			when := taskWhen(it)
+			if cols.whenClipped {
+				when = pad(truncate(when, cols.when), cols.when)
+			}
+			if selected {
+				when = StyleSelectedRow.Render(when)
+			} else {
+				when = StyleMuted.Render(when)
+			}
+			cells = append(cells, when)
+		}
+		b.WriteString(strings.Join(cells, " ") + "\n")
 	}
 	// A "load more" hint takes the row under the last task when the window
 	// reaches the end of the loaded list and an older page is available (or
@@ -5192,7 +5212,9 @@ func (a *App) taskDetailLines(t *TasksTab) []string {
 	// lifecycle state it displaced is only visible here — show both, labelled,
 	// rather than leaving the operator to infer one from the other.
 	if d.SourceStatus != "" {
-		row("Source", taskSourceStatusBadge(*d))
+		// The panel keeps the badge's own width: settings.dashboard.columns
+		// describes the list's table, and this panel has a layout of its own.
+		row("Source", taskSourceStatusBadge(*d, statusBadgeW))
 	}
 	if d.OutstandingWorkflows > 0 {
 		row("Outstanding", fmt.Sprintf("%d workflow(s) running", d.OutstandingWorkflows))
@@ -7458,6 +7480,20 @@ func padLeft(s string, width int) string {
 // rendered at full length and pushed the row's remaining columns out of
 // alignment.
 func taskStatusBadge(status string) string {
+	return taskStatusBadgeWidth(status, statusBadgeW)
+}
+
+// statusBadgeW is the width the lifecycle badge is designed for: badgeLabel picks
+// words that fit it, and the detail panel and the Agents tab — the two places
+// that show it outside the Tasks list — size their rows around it.
+const statusBadgeW = 8
+
+// taskStatusBadgeWidth is taskStatusBadge at an explicit width, for the one
+// caller that has to fill a column wider than the badge's own: the Tasks list's
+// STATUS column, whose width settings.dashboard.columns can raise. Every other
+// caller keeps statusBadgeW, so a configured column cannot change what the
+// detail panel or the Agents tab render.
+func taskStatusBadgeWidth(status string, width int) string {
 	canonical, reason := state.NormalizeWithReason(status)
 
 	style := StyleMuted
@@ -7473,7 +7509,7 @@ func taskStatusBadge(status string) string {
 		style = StyleWarning
 	}
 
-	return style.Render(pad(truncate(valueOr(badgeLabel(status, canonical, reason), "—"), 8), 8))
+	return style.Render(pad(truncate(valueOr(badgeLabel(status, canonical, reason), "—"), width), width))
 }
 
 // taskSourceStatusBadge renders the Tasks list's STATUS column, which shows the
@@ -7497,10 +7533,13 @@ func taskStatusBadge(status string) string {
 // The width is enforced by truncation, not just padding, for the same reason as
 // in taskStatusBadge and more so: this is unbounded third-party text, so an
 // unclipped "In Review by QA" would push the row's remaining columns out of
-// alignment.
-func taskSourceStatusBadge(it TaskItem) string {
+// alignment. The width is the caller's, because the only two callers want
+// different things: the list passes its configured column width, while the
+// detail panel passes the badge's own so a column setting cannot reshape a panel
+// that has a layout of its own.
+func taskSourceStatusBadge(it TaskItem, width int) string {
 	if it.SourceStatus == "" {
-		return taskStatusBadge(it.Status)
+		return taskStatusBadgeWidth(it.Status, width)
 	}
 
 	style := StyleMuted
@@ -7511,7 +7550,7 @@ func taskSourceStatusBadge(it TaskItem) string {
 		style = StyleWarning // live: still actionable in the source
 	}
 
-	return style.Render(pad(truncate(it.SourceStatus, 8), 8))
+	return style.Render(pad(truncate(it.SourceStatus, width), width))
 }
 
 // badgeLabel picks the ≤8-char word shown in a status badge.

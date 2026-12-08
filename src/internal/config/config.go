@@ -580,6 +580,29 @@ type DashboardSettings struct {
 	// degrades to any terminal size and carries the full history; the board
 	// earns its space once a hive runs enough concurrent work to need grouping.
 	DefaultView string `yaml:"default_view,omitempty"`
+	// Columns configures the Tasks list's table, keyed by column name: number,
+	// title, step, status, when. A name that is not one of those is ignored
+	// rather than rejected — a typo in a config file should cost the operator
+	// that one entry, not the dashboard.
+	Columns map[string]DashboardColumn `yaml:"columns,omitempty"`
+}
+
+// DashboardColumn is one Tasks list column's settings. Both fields are optional:
+// an entry that sets neither leaves the built-in layout alone.
+type DashboardColumn struct {
+	// Width is the column's maximum width in characters. It is a pointer so that
+	// an absent width — keep the built-in default — stays distinguishable from an
+	// explicit 0, which hides the column, as do a negative width and Hidden.
+	//
+	// The number and title columns are sized from their content, so a width caps
+	// them rather than replacing them; the fixed-width columns take it as their
+	// width. An over-wide value is clamped to what the terminal can hold, so a
+	// mistake here cannot push the other columns off screen.
+	Width *int `yaml:"width,omitempty"`
+	// Hidden drops the column from the list entirely. The space it would have
+	// taken goes to the title column, which is the one that absorbs the
+	// remainder.
+	Hidden bool `yaml:"hidden,omitempty"`
 }
 
 // EventSettings controls persisted structured execution events. Events are

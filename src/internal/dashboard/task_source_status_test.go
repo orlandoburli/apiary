@@ -16,20 +16,20 @@ import (
 // The Tasks list's STATUS column shows the bound source item's own status, so a
 // GitHub issue reads open/closed and a Jira issue reads its status name. These
 // pin the two things that can go wrong with that: the value must survive
-// verbatim, and it must not be allowed to break the 8-char column, because it is
-// unbounded third-party text rather than one of Apiary's own states.
+// verbatim, and it must not be allowed to break the column it is given, because
+// it is unbounded third-party text rather than one of Apiary's own states.
 func TestTaskSourceStatusBadge_RendersSourceStatus(t *testing.T) {
 	cases := map[string]string{
 		"open":   "open",
 		"closed": "closed",
 	}
 	for source, want := range cases {
-		out := stripANSI(taskSourceStatusBadge(TaskItem{Status: "running", SourceStatus: source}))
+		out := stripANSI(taskSourceStatusBadge(TaskItem{Status: "running", SourceStatus: source}, statusBadgeW))
 		if !strings.Contains(out, want) {
 			t.Errorf("taskSourceStatusBadge(SourceStatus=%q) = %q, want it to contain %q", source, out, want)
 		}
 		if got := lipgloss.Width(out); got != 8 {
-			t.Errorf("taskSourceStatusBadge(SourceStatus=%q) width = %d, want the 8-char column", source, got)
+			t.Errorf("taskSourceStatusBadge(SourceStatus=%q) width = %d, want the 8-char badge", source, got)
 		}
 	}
 }
@@ -38,12 +38,12 @@ func TestTaskSourceStatusBadge_RendersSourceStatus(t *testing.T) {
 // nothing to say in this column, so it must still show the lifecycle state the
 // column used to show rather than an empty cell.
 func TestTaskSourceStatusBadge_FallsBackToLifecycle(t *testing.T) {
-	out := stripANSI(taskSourceStatusBadge(TaskItem{Status: "done"}))
+	out := stripANSI(taskSourceStatusBadge(TaskItem{Status: "done"}, statusBadgeW))
 	if !strings.Contains(out, "done") {
 		t.Errorf("taskSourceStatusBadge(no source status) = %q, want the lifecycle badge 'done'", out)
 	}
 	if got := lipgloss.Width(out); got != 8 {
-		t.Errorf("fallback badge width = %d, want the 8-char column", got)
+		t.Errorf("fallback badge width = %d, want the 8-char badge", got)
 	}
 }
 
@@ -51,9 +51,9 @@ func TestTaskSourceStatusBadge_FallsBackToLifecycle(t *testing.T) {
 // full length: an unclipped "In Review by QA team" would push the row's WHEN
 // column out of alignment for every row below it.
 func TestTaskSourceStatusBadge_LongStatusStaysInColumn(t *testing.T) {
-	out := stripANSI(taskSourceStatusBadge(TaskItem{Status: "running", SourceStatus: "In Review by QA team"}))
+	out := stripANSI(taskSourceStatusBadge(TaskItem{Status: "running", SourceStatus: "In Review by QA team"}, statusBadgeW))
 	if got := lipgloss.Width(out); got != 8 {
-		t.Errorf("long source status width = %d, want it truncated to the 8-char column (%q)", got, out)
+		t.Errorf("long source status width = %d, want it truncated to the 8-char badge (%q)", got, out)
 	}
 	if !strings.HasSuffix(strings.TrimRight(out, " "), "…") {
 		t.Errorf("long source status %q should be visibly truncated with an ellipsis", out)

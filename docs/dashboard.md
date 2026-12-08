@@ -213,10 +213,10 @@ matches page the same way. The filter matches the title, the task id, the
 state, and the source reference (`#412`, `ERP-42`) of any binding.
 
 ```
-   #          TASK                            STEP           STATUS   WHEN
-▶  #412       Fix approval gate re-entry      review 3/5     running  4m ago
-   #401       Port pgsink to new columns      check-ci 4/6   blocked  1h ago
-   #396       Decompose the spec              ⑂ 3 steps      running  8m ago
+   #          TASK                            STEP           STATUS           WHEN
+ ▶  #412       Fix approval gate re-entry      review 3/5     running          4m ago
+    #401       Port pgsink to new columns      check-ci 4/6   blocked          1h ago
+    #396       Decompose the spec              ⑂ 3 steps      running          8m ago
 ```
 
 The **STEP** column answers "where has it got to": the step now executing and
@@ -261,6 +261,35 @@ completed. A task that was retried shows its attempt count in the Details view.
 ![Tasks list](screenshots/tasks.png)
 ![Task detail view](screenshots/tasks-detail.png)
 ![Task logs view](screenshots/tasks-logs.png)
+
+#### Tasks list columns
+
+The list's table is configurable per hive:
+
+```yaml
+settings:
+  dashboard:
+    columns:
+      number: {width: 10}     # a maximum; the column sizes itself from the data
+      title:  {width: 40}     # a maximum; it takes whatever the others leave
+      step:   {hidden: true}  # drop STEP entirely
+      status: {width: 20}     # the bound source item's own status
+      when:   {width: 11}
+```
+
+| Column | What `width` means |
+|---|---|
+| `number` | A maximum. The column is sized to the widest reference on screen — a routine occurrence id is 29+ chars — and this caps it |
+| `title` | A maximum. TASK is the remainder, so hiding another column gives it that column's space |
+| `step` | The column's width |
+| `status` | The column's width. The source status is truncated to it |
+| `when` | The column's width |
+
+- `hidden: true` drops the column from the header and from every row. A `width` of `0` or less does the same.
+- A name that is not one of those five is ignored: a typo in `apiary.yaml` costs that one entry, not the dashboard.
+- A width wider than the terminal is capped so the table still renders, and TASK keeps a 10-column floor — the fixed columns shrink in proportion to leave it.
+
+With none of this set, the list keeps its built-in layout: STATUS is 16 columns (it used to be 8, which cut Jira's "In Review" to `In Revi…`), STEP is 16, WHEN is 11, and `#` sizes itself from the data.
 
 #### Workflow monitor
 
